@@ -290,6 +290,32 @@ carries: TCP 620-850 Mbit/s, UDP 600 Mbit/s without loss. The tunnel is what lim
 it: the VMs reach 7 Gbit/s directly and 1.3-1.9 Gbit/s over WireGuard alone, and
 phantun, at more than a core on each side, halves that.
 
+### UDP through each link
+
+`iperf3 -c <IP> -p <PORT> -R -u -l 1400 -b 1000m -t 30 -P 5` sends 5 UDP flows of
+1 Gbit/s from the server to the client, 5 Gbit/s in all, here between the two
+4-vCPU VMs: client next to the edge, server next to the agent. Each link carries it
+alone, then with rustyproxy over it; the same with 1200-byte datagrams (`-l 1200`).
+What gets through:
+
+| Link | Datagrams | Link alone | Through rustyproxy |
+|---|---|---|---|
+| Direct | 1400 B | 2.9-3.0 Gbit/s | 1.2 Gbit/s |
+| Direct | 1200 B | 2.6-2.7 Gbit/s | 1.0-1.2 Gbit/s |
+| WireGuard | 1400 B | almost nothing, fragmented | 250-640 Mbit/s, fragmented |
+| WireGuard | 1200 B | 1.2-1.3 Gbit/s | 1.0 Gbit/s |
+| WireGuard over phantun | 1400 B | 620-650 Mbit/s | 315 Mbit/s, fragmented |
+| WireGuard over phantun | 1200 B | 470-560 Mbit/s | 525-540 Mbit/s |
+
+- rustyproxy forwards up to 1.2 Gbit/s of UDP, 100 000 to 125 000 datagrams per
+  second each way: each direction runs on one thread, and the agent's fills a vCPU.
+  That is most of what WireGuard carries, and all that phantun does.
+- A 1400-byte datagram takes 1428 bytes as an IP packet: more than WireGuard's
+  default 1420-byte MTU, and with rustyproxy's 22 bytes, more than the 1428 of
+  WireGuard over phantun too. The kernel then sends it as two fragments, and at
+  these rates most of them are lost. Game datagrams usually stay around 1200 bytes,
+  which fit everywhere.
+
 ### Tuning the hosts
 
 - **UDP buffers.** phantun keeps the default 208 KB socket buffers, and its sockets
