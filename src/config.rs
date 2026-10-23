@@ -126,16 +126,19 @@ const fn default_udp_max_flows() -> usize {
 }
 
 pub fn load(path: &Path) -> Result<Config, String> {
-    let load = || {
-        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let config = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        match &config {
-            Config::Edge(edge) => edge.validate(),
-            Config::Agent(agent) => agent.validate(),
-        }?;
-        Ok(config)
-    };
-    load().map_err(|e: String| format!("{}: {e}", path.display()))
+    std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| parse(&text))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn parse(text: &str) -> Result<Config, String> {
+    let config = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    match &config {
+        Config::Edge(edge) => edge.validate(),
+        Config::Agent(agent) => agent.validate(),
+    }?;
+    Ok(config)
 }
 
 impl Edge {
@@ -284,4 +287,46 @@ fn check_upstreams(id: &str, upstreams: &[Upstream]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// One configuration per line, then `=>` and the error it gets, if any.
+    const CASES: &str = r#"
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"tcp","listen":["[::]:1"]},{"id":"g","protocol":"udp","listen":["[::]:1"]}]} =>
+{"role":"edge","agents":{"a":"10.0.0.1:1","b":"10.0.0.2:1"},"services":[{"id":"g","protocol":"minecraft","listen":["[::]:1"],"agent":"a","hosts":{"new.example":"b"}},{"id":"g","protocol":"udp","listen":["[::]:2"],"agent":"b"}]} =>
+{"role":"edge","agents":{},"services":[{"id":"g","protocol":"tcp","listen":["[::]:1"]}]} => no agents
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[]} => no services
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"tcp","listen":[]}]} => no listen address
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"tcp","listen":["[::]:1"]},{"id":"h","protocol":"minecraft","listen":["[::]:1"]}]} => already listened on
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"tcp","listen":["[::]:1"],"agent":"c"}]} => unknown agent c
+{"role":"edge","agents":{"a":"10.0.0.1:1","b":"10.0.0.2:1"},"services":[{"id":"g","protocol":"tcp","listen":["[::]:1"]}]} => several agents
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"tcp","listen":["[::]:1"],"hosts":{"x":"a"}}]} => hosts are for minecraft
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"minecraft","listen":["[::]:1"],"hosts":{"*":"a"}}]} => not "*"
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"minecraft","listen":["[::]:1"],"hosts":{"X.example":"a","x.example.":"a"}}]} => duplicate host
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"minecraft","listen":["[::]:1"],"hosts":{"x":"c"}}]} => unknown agent c
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"tcp","listen":["[::]:1"],"listn":[]}]} => unknown field
+{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"[::1]:1"}]},{"id":"g","protocol":"udp","upstreams":[{"address":"name.example:1"}]},{"id":"mc","protocol":"minecraft","hosts":{"*":[{"address":"10.0.0.9:1"}]}}]} =>
+{"role":"agent","tunnel":"10.0.0.1:1","services":[]} => no services
+{"role":"agent","tunnel":"10.0.0.1:1","udp_timeout_secs":0,"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1"}]}]} => must be positive
+{"role":"agent","tunnel":"10.0.0.1:1","udp_max_flows":0,"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1"}]}]} => must be positive
+{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"10.0.0.9:1"}]},{"id":"g","protocol":"minecraft","hosts":{"x":[{"address":"10.0.0.9:1"}]}}]} => duplicate minecraft service
+{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"tcp","upstreams":[]}]} => no upstreams
+{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"10.0.0.9"}]}]} => is not host:port
+{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"minecraft","hosts":{}}]} => no hosts
+{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"minecraft","hosts":{"X":[{"address":"10.0.0.9:1"}],"x.":[{"address":"10.0.0.9:1"}]}}]} => duplicate host
+{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1","proxy_protocol":"v1"}]}]} => v1 does not support UDP
+"#;
+
+    #[test]
+    fn validates_configurations() {
+        for case in CASES.lines().filter(|line| !line.is_empty()) {
+            let (json, error) = case.split_once(" =>").unwrap();
+            match (super::parse(json), error.trim()) {
+                (Ok(_), "") => {}
+                (Err(e), error) if !error.is_empty() && e.contains(error) => {}
+                (result, error) => panic!("{json}: {:?}, expected {error:?}", result.err()),
+            }
+        }
+    }
 }

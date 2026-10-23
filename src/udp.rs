@@ -519,3 +519,79 @@ unsafe fn put_cmsg<T>(cmsg: *mut libc::cmsghdr, level: c_int, ty: c_int, data: T
         libc::CMSG_SPACE(size_of::<T>() as _) as _
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::UdpSocket;
+
+    use super::*;
+    use crate::proto::Header;
+
+    /// Datagrams already queued come out of one call, each with its source and the
+    /// address it was sent to; twice, as the headers are reset between calls.
+    #[test]
+    fn receives_batches() {
+        let mut batch = RecvBatch::new();
+        for ip in ["127.0.0.1:0", "[::1]:0"] {
+            // Hosts without IPv6 skip it.
+            let Ok(socket) = net::udp_bind(ip.parse().unwrap(), true) else {
+                continue;
+            };
+            let to = socket.local_addr().unwrap();
+            let client = UdpSocket::bind(ip).unwrap();
+            for _ in 0..2 {
+                let datagrams = [vec![1], vec![2; 2000], vec![3; 3]];
+                for datagram in &datagrams {
+                    client.send_to(datagram, to).unwrap();
+                }
+                assert_eq!(batch.recv(socket.as_raw_fd(), false).unwrap(), 3);
+                for (i, datagram) in datagrams.iter().enumerate() {
+                    assert_eq!(batch.datagram(i), datagram);
+                    assert_eq!(batch.source(i), client.local_addr().ok());
+                    assert_eq!(batch.destination(i), Some(to.ip()));
+                }
+            }
+        }
+    }
+
+    /// Small records to one agent, large ones to another: each gets its own
+    /// datagrams, filled up to the path MTU, and every record comes out unchanged.
+    #[test]
+    fn packs_records_per_destination() {
+        let tunnel = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let agents = [(); 2].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
+        let client = "203.0.113.9:1".parse().unwrap();
+        let header = Header::new(1, 2, client, "198.51.100.1:2".parse().unwrap());
+        let mut prefix = [0; proto::MAX_LEN];
+        let prefix = &mut prefix[..header.len()];
+        header.write(prefix);
+        let payloads: Vec<_> = (0..40u8)
+            .map(|i| vec![i; if i % 2 == 0 { 100 } else { 6000 }])
+            .collect();
+        let mut packer = Packer::new(false);
+        for (i, payload) in payloads.iter().enumerate() {
+            let agent = agents[i % 2].local_addr().unwrap();
+            packer.push(tunnel.as_raw_fd(), agent, prefix, payload);
+        }
+        // Larger than a slot: dropped.
+        let mut buf = vec![0; SLOT];
+        let agent = agents[0].local_addr().unwrap();
+        packer.push(tunnel.as_raw_fd(), agent, prefix, &buf);
+        packer.flush(tunnel.as_raw_fd());
+
+        // 20 records of 122 bytes fit in one datagram; 20 of 6022, in two of 10.
+        for (i, agent) in agents.iter().enumerate() {
+            agent.set_nonblocking(true).unwrap();
+            let (mut datagrams, mut received) = (0, Vec::new());
+            while let Ok(n) = agent.recv(&mut buf) {
+                datagrams += 1;
+                for (record, payload) in proto::records(&buf[..n]) {
+                    assert_eq!(record, header);
+                    received.push(payload.to_vec());
+                }
+            }
+            assert_eq!(datagrams, i + 1);
+            assert!(received.iter().eq(payloads.iter().skip(i).step_by(2)));
+        }
+    }
+}

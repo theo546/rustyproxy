@@ -212,8 +212,9 @@ fn assert_tcp_echo(addr: SocketAddr, len: usize) {
         assert!(received == expected, "echoed bytes differ");
     });
     stream.write_all(&data).unwrap();
-    reading.join().unwrap();
+    // Half-closed right away: the echo must still come back in full.
     stream.shutdown(std::net::Shutdown::Write).unwrap();
+    reading.join().unwrap();
     assert_eq!(
         stream.read(&mut [0; 1]).unwrap(),
         0,
@@ -276,16 +277,19 @@ fn tcp_round_trip_ipv6() {
 
 #[test]
 fn tcp_fails_over_to_next_priority() {
-    let (high, low) = (tcp_echo("127.0.0.1", b"h"), tcp_echo("127.0.0.1", b"l"));
+    let [high, also, low] = [b"h", b"a", b"l"].map(|tag| tcp_echo("127.0.0.1", tag));
     let dead = free_port("127.0.0.1");
     let listen = free_port("127.0.0.1");
     let upstreams = format!(
         r#"[{{"address":"{low}","priority":1}},{{"address":"{dead}","priority":10}},
-            {{"address":"{high}","priority":5}}]"#
+            {{"address":"{high}","priority":5}},{{"address":"{also}","priority":5}}]"#
     );
     let (edge, agent) = tcp_services("failover", listen, &upstreams);
     let _setup = setup("127.0.0.1", &edge, &agent);
-    assert_eq!(read_byte(&mut connect(listen)), b'h');
+    // Past the dead upstream, the two of priority 5 take turns.
+    let mut tags = [(); 2].map(|()| read_byte(&mut connect(listen)));
+    tags.sort_unstable();
+    assert_eq!(tags, [b'a', b'h']);
 }
 
 #[test]
@@ -478,21 +482,25 @@ fn udp_proxy_protocol_v2() {
     let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
     backend.set_read_timeout(Some(TIMEOUT)).unwrap();
     let backend_addr = backend.local_addr().unwrap();
-    let listen = free_port("127.0.0.1");
-    let edge = format!(r#"[{{"id":"pp","protocol":"udp","listen":["{listen}"]}}]"#);
+    // A wildcard listener, reached at another of the host's addresses.
+    let port = free_port("127.0.0.1").port();
+    let listen = SocketAddr::from(([127, 0, 0, 2], port));
+    let edge = format!(r#"[{{"id":"pp","protocol":"udp","listen":["0.0.0.0:{port}"]}}]"#);
     let agent = format!(
         r#"[{{"id":"pp","protocol":"udp","upstreams":[{{"address":"{backend_addr}","proxy_protocol":"v2"}}]}}]"#
     );
     let _setup = setup("127.0.0.1", &edge, &agent);
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port = client.local_addr().unwrap().port();
-    client.send_to(b"query", listen).unwrap();
+    // Connected, so that a reply from any other source address is dropped.
+    client.connect(listen).unwrap();
+    let client_port = client.local_addr().unwrap().port();
+    client.send(b"query").unwrap();
     let mut buf = [0; 2048];
     let (n, flow) = backend.recv_from(&mut buf).unwrap();
     let mut expected =
-        b"\r\n\r\n\0\r\nQUIT\n\x21\x12\x00\x0c\x7f\x00\x00\x01\x7f\x00\x00\x01".to_vec();
+        b"\r\n\r\n\0\r\nQUIT\n\x21\x12\x00\x0c\x7f\x00\x00\x01\x7f\x00\x00\x02".to_vec();
+    expected.extend_from_slice(&client_port.to_be_bytes());
     expected.extend_from_slice(&port.to_be_bytes());
-    expected.extend_from_slice(&listen.port().to_be_bytes());
     expected.extend_from_slice(b"query");
     assert_eq!(&buf[..n], expected);
     backend.send_to(b"reply", flow).unwrap();
@@ -512,13 +520,20 @@ fn udp_flow_expires_and_reopens() {
         format!(r#"[{{"id":"t","protocol":"udp","upstreams":[{{"address":"{backend_addr}"}}]}}]"#);
     let _setup = setup("127.0.0.1", &edge, &agent);
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut buf = [0; 64];
     client.send_to(b"a", listen).unwrap();
     let (_, first) = backend.recv_from(&mut buf).unwrap();
-    client.send_to(b"b", listen).unwrap();
-    let (_, same) = backend.recv_from(&mut buf).unwrap();
-    assert_eq!(first, same, "one client maps to one upstream socket");
-    // udp_timeout_secs is 2 and the sweep runs every second.
+    // udp_timeout_secs is 2 and the sweep runs every second: busy past that, a flow
+    // keeps its upstream socket and its replies.
+    for _ in 0..5 {
+        thread::sleep(Duration::from_millis(500));
+        client.send_to(b"b", listen).unwrap();
+        let (_, same) = backend.recv_from(&mut buf).unwrap();
+        assert_eq!(first, same, "one client maps to one upstream socket");
+        backend.send_to(b"r", same).unwrap();
+        assert_eq!(client.recv(&mut buf).unwrap(), 1);
+    }
     thread::sleep(Duration::from_millis(3500));
     client.send_to(b"c", listen).unwrap();
     let (_, reopened) = backend.recv_from(&mut buf).unwrap();
