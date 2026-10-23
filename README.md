@@ -264,7 +264,7 @@ On loopback (Ryzen 5900X), CPU being the edge's and the agent's together:
 | TCP, 8 connections, echoed | 55 Gbit/s, 5.1 cores |
 | TCP, 200 players, 20 msg/s | p50 0.5 ms, p99 3.2 ms |
 | UDP, 1 flow, 100k packets/s | no loss, p50 0.05 ms |
-| UDP, 500 players, 66 packets/s | no loss, p50 0.07 ms |
+| UDP, 500 players, 66 packets/s | no loss, p50 0.06 ms |
 | UDP, 2000 players, 30 packets/s | no loss, p50 0.07 ms |
 | UDP, 1 flow, as fast as possible | 2.0 Gbit/s |
 
@@ -281,11 +281,14 @@ include the 15 ms between the VMs and the home connection.
 | TCP, upload / download | 623 / 529 Mbit/s | 471 / 390 Mbit/s |
 
 On the edge, phantun takes about as much CPU as rustyproxy; with one vCPU, 1000
-players fill the core. Between the two VMs with 4 vCPU each, the proxy carries what
-the bare tunnel carries (TCP 583 / 804 Mbit/s, UDP 500 Mbit/s without loss). From
-500 players on, loss varies from one run to the next, and these VMs drop packets
-even with CPU to spare, other traffic between them too: the limit is their network,
-not the proxy.
+players fill the core. From 500 players on, loss varies from one run to the next,
+and these VMs drop packets even with CPU to spare, other traffic between them too:
+the limit is their network, not the proxy.
+
+Between the two VMs with 4 vCPU each, the proxy carries what the bare tunnel
+carries: TCP 620-850 Mbit/s, UDP 600 Mbit/s without loss. The tunnel is what limits
+it: the VMs reach 7 Gbit/s directly and 1.3-1.9 Gbit/s over WireGuard alone, and
+phantun, at more than a core on each side, halves that.
 
 ### Tuning the hosts
 
