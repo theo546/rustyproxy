@@ -1,0 +1,705 @@
+//! Runs a real edge and agent on loopback and checks what upstreams and clients see.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+/// A Minecraft status ping, which the pong echoes.
+const PING: [u8; 10] = [9, 1, 1, 2, 3, 4, 5, 6, 7, 8];
+
+/// Held while probing ports and while spawning: a child keeps copies of the probe
+/// sockets until it executes the proxy, which then finds their ports taken.
+static FORK: Mutex<()> = Mutex::new(());
+
+struct Proxy {
+    child: Child,
+    config: PathBuf,
+    log: mpsc::Receiver<String>,
+}
+
+impl Proxy {
+    /// Waits until the proxy logs a line containing `text`.
+    fn wait_for(&self, text: &str) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self
+                .log
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("proxy never logged {text:?}"));
+            if line.contains(text) {
+                return;
+            }
+        }
+    }
+
+    /// Replaces the configuration file and asks the proxy to reload it.
+    fn reload(&self, config: &str) {
+        std::fs::write(&self.config, config).unwrap();
+        // SAFETY: plain syscall on our own child.
+        let sent = unsafe { libc::kill(self.child.id() as i32, libc::SIGHUP) };
+        assert_eq!(sent, 0);
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.config);
+    }
+}
+
+/// Starts the proxy and waits until it logs `ready`.
+fn spawn(config: &str, ready: &str) -> Proxy {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "e2e-{}-{}.json",
+        std::process::id(),
+        NEXT.fetch_add(1, Relaxed)
+    ));
+    std::fs::write(&path, config).unwrap();
+    let forking = FORK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustyproxy"))
+        .arg(&path)
+        .env("RUSTYPROXY_LOG", "debug")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(forking);
+    let stderr = child.stderr.take().unwrap();
+    let (tx, log) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            eprintln!("{line}");
+            let _ = tx.send(line);
+        }
+    });
+    let proxy = Proxy {
+        child,
+        config: path,
+        log,
+    };
+    proxy.wait_for(ready);
+    proxy
+}
+
+/// A port free for both TCP and UDP on `ip`, below the ephemeral range: the kernel
+/// does not hand it to another test's socket before the proxy binds it. Each test
+/// process takes 50, of which the suite uses about 40.
+fn free_port(ip: &str) -> SocketAddr {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20_000 + (std::process::id() % 200) as u16 * 50;
+    loop {
+        let addr: SocketAddr = format!("{ip}:{}", base + NEXT.fetch_add(1, Relaxed))
+            .parse()
+            .unwrap();
+        let _forking = FORK.lock().unwrap_or_else(PoisonError::into_inner);
+        if TcpListener::bind(addr).is_ok() && UdpSocket::bind(addr).is_ok() {
+            return addr;
+        }
+    }
+}
+
+fn ipv6_available() -> bool {
+    TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
+}
+
+struct Setup {
+    agent: Proxy,
+    edge: Proxy,
+    tunnel: SocketAddr,
+}
+
+/// `edge_services` and `agent_services` are JSON arrays of services.
+fn setup(ip: &str, edge_services: &str, agent_services: &str) -> Setup {
+    setup_with(
+        ip,
+        edge_services,
+        &format!(r#""services":{agent_services}"#),
+    )
+}
+
+/// `agent` holds the agent's settings besides its role and tunnel.
+fn setup_with(ip: &str, edge_services: &str, agent: &str) -> Setup {
+    let tunnel = free_port(ip);
+    let agent = spawn(&agent_config(tunnel, agent), "tunnel listening");
+    let edge = spawn(&edge_config(tunnel, edge_services), "listening on");
+    Setup {
+        agent,
+        edge,
+        tunnel,
+    }
+}
+
+/// An edge with a single agent.
+fn edge_config(tunnel: SocketAddr, services: &str) -> String {
+    format!(r#"{{"role":"edge","agents":{{"a":"{tunnel}"}},"services":{services}}}"#)
+}
+
+fn agent_config(tunnel: SocketAddr, settings: &str) -> String {
+    format!(r#"{{"role":"agent","tunnel":"{tunnel}","udp_timeout_secs":2,{settings}}}"#)
+}
+
+/// Writes `tag` to every connection, then echoes.
+fn tcp_echo(ip: &str, tag: &'static [u8]) -> SocketAddr {
+    let listener = TcpListener::bind(format!("{ip}:0")).unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            thread::spawn(move || {
+                let mut buf = vec![0; 65536];
+                let _ = stream.write_all(tag);
+                while let Ok(n @ 1..) = stream.read(&mut buf) {
+                    if stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Accepts one connection and sends back everything it receives until EOF.
+fn tcp_capture(ip: &str) -> (SocketAddr, mpsc::Receiver<Vec<u8>>) {
+    let listener = TcpListener::bind(format!("{ip}:0")).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, captured) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).unwrap();
+        let _ = tx.send(data);
+    });
+    (addr, captured)
+}
+
+fn udp_echo(ip: &str) -> SocketAddr {
+    let socket = UdpSocket::bind(format!("{ip}:0")).unwrap();
+    let addr = socket.local_addr().unwrap();
+    thread::spawn(move || {
+        let mut buf = vec![0; 65536];
+        while let Ok((n, peer)) = socket.recv_from(&mut buf) {
+            let _ = socket.send_to(&buf[..n], peer);
+        }
+    });
+    addr
+}
+
+fn connect(addr: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect_timeout(&addr, TIMEOUT).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream
+}
+
+fn assert_tcp_echo(addr: SocketAddr, len: usize) {
+    let mut stream = connect(addr);
+    let data: Vec<u8> = (0..len).map(|i| (i * 7 + i / 251) as u8).collect();
+    let mut reader = stream.try_clone().unwrap();
+    let expected = data.clone();
+    let reading = thread::spawn(move || {
+        let mut received = vec![0; expected.len()];
+        reader.read_exact(&mut received).unwrap();
+        assert!(received == expected, "echoed bytes differ");
+    });
+    stream.write_all(&data).unwrap();
+    reading.join().unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(
+        stream.read(&mut [0; 1]).unwrap(),
+        0,
+        "expected EOF after half-close"
+    );
+}
+
+fn udp_exchange(socket: &UdpSocket, to: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    socket
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut buf = vec![0; 65536];
+    // Late replies to an earlier exchange would pass for this one's.
+    socket.set_nonblocking(true).unwrap();
+    while socket.recv(&mut buf).is_ok() {}
+    socket.set_nonblocking(false).unwrap();
+    for _ in 0..25 {
+        socket.send_to(payload, to).unwrap();
+        if let Ok(n) = socket.recv(&mut buf) {
+            return buf[..n].to_vec();
+        }
+    }
+    panic!("no UDP reply from {to}");
+}
+
+fn tcp_services(id: &str, listen: SocketAddr, upstreams: &str) -> (String, String) {
+    (
+        format!(r#"[{{"id":"{id}","protocol":"tcp","listen":["{listen}"]}}]"#),
+        format!(r#"[{{"id":"{id}","protocol":"tcp","upstreams":{upstreams}}}]"#),
+    )
+}
+
+#[test]
+fn tcp_round_trip() {
+    let backend = tcp_echo("127.0.0.1", b"");
+    let listen = free_port("127.0.0.1");
+    let (edge, agent) = tcp_services("echo", listen, &format!(r#"[{{"address":"{backend}"}}]"#));
+    let _setup = setup("127.0.0.1", &edge, &agent);
+    assert_tcp_echo(listen, 11);
+    assert_tcp_echo(listen, 32 << 20);
+    let clients: Vec<_> = (0..16)
+        .map(|_| thread::spawn(move || assert_tcp_echo(listen, 1 << 20)))
+        .collect();
+    for client in clients {
+        client.join().unwrap();
+    }
+}
+
+#[test]
+fn tcp_round_trip_ipv6() {
+    if !ipv6_available() {
+        return;
+    }
+    let backend = tcp_echo("[::1]", b"");
+    let listen = free_port("[::1]");
+    let (edge, agent) = tcp_services("echo6", listen, &format!(r#"[{{"address":"{backend}"}}]"#));
+    let _setup = setup("[::1]", &edge, &agent);
+    assert_tcp_echo(listen, 1 << 20);
+}
+
+#[test]
+fn tcp_fails_over_to_next_priority() {
+    let (high, low) = (tcp_echo("127.0.0.1", b"h"), tcp_echo("127.0.0.1", b"l"));
+    let dead = free_port("127.0.0.1");
+    let listen = free_port("127.0.0.1");
+    let upstreams = format!(
+        r#"[{{"address":"{low}","priority":1}},{{"address":"{dead}","priority":10}},
+            {{"address":"{high}","priority":5}}]"#
+    );
+    let (edge, agent) = tcp_services("failover", listen, &upstreams);
+    let _setup = setup("127.0.0.1", &edge, &agent);
+    assert_eq!(read_byte(&mut connect(listen)), b'h');
+}
+
+#[test]
+fn tcp_proxy_protocol() {
+    let (backend, captured) = tcp_capture("127.0.0.1");
+    let listen = free_port("127.0.0.1");
+    let upstreams = format!(r#"[{{"address":"{backend}","proxy_protocol":"v1"}}]"#);
+    let (edge, agent) = tcp_services("pp", listen, &upstreams);
+    let _setup = setup("127.0.0.1", &edge, &agent);
+    let mut client = connect(listen);
+    let client_port = client.local_addr().unwrap().port();
+    client.write_all(b"hello").unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    let expected = format!(
+        "PROXY TCP4 127.0.0.1 127.0.0.1 {client_port} {}\r\nhello",
+        listen.port()
+    );
+    assert_eq!(captured.recv_timeout(TIMEOUT).unwrap(), expected.as_bytes());
+}
+
+fn varint(out: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn handshake(host: &str, state: u32) -> Vec<u8> {
+    let mut body = vec![0];
+    varint(&mut body, 772);
+    varint(&mut body, host.len() as u32);
+    body.extend_from_slice(host.as_bytes());
+    body.extend_from_slice(&25565u16.to_be_bytes());
+    varint(&mut body, state);
+    let mut packet = Vec::new();
+    varint(&mut packet, body.len() as u32);
+    packet.extend_from_slice(&body);
+    packet
+}
+
+#[test]
+fn minecraft_routes_by_hostname() {
+    let (lobby, lobby_data) = tcp_capture("127.0.0.1");
+    let (survival, survival_data) = tcp_capture("127.0.0.1");
+    let (listen, dead) = (free_port("127.0.0.1"), free_port("127.0.0.1"));
+    // The edge parses the handshake too, before handing it over.
+    let edge = format!(r#"[{{"id":"mc","protocol":"minecraft","listen":["{listen}"]}}]"#);
+    let agent = format!(
+        r#"[{{"id":"mc","protocol":"minecraft","hosts":{{
+            "lobby.example.com":[{{"address":"{lobby}"}}],
+            "Survival.Example.com.":[{{"address":"{survival}"}}],
+            "down.example.com":[{{"address":"{dead}"}}]}}}}]"#
+    );
+    let _setup = setup("127.0.0.1", &edge, &agent);
+
+    for (host, captured) in [
+        ("LOBBY.example.com", lobby_data),
+        ("survival.example.com.\0FML3\0", survival_data),
+    ] {
+        let mut sent = handshake(host, 2);
+        sent.extend_from_slice(&[5, 0, 3, b'b', b'o', b'b']);
+        let mut client = connect(listen);
+        // Split writes exercise reassembly of the handshake.
+        client.write_all(&sent[..3]).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        client.write_all(&sent[3..]).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(captured.recv_timeout(TIMEOUT).unwrap(), sent);
+    }
+
+    for (host, reason) in [
+        ("unknown.example.com", "Unknown server address"),
+        ("down.example.com", "Server unavailable"),
+    ] {
+        let reply = minecraft_reply(listen, &handshake(host, 2));
+        assert!(
+            String::from_utf8_lossy(&reply).contains(reason),
+            "{reply:?}"
+        );
+    }
+    let reply = minecraft_reply(listen, &status_ping("unknown.example.com"));
+    assert!(
+        String::from_utf8_lossy(&reply)
+            .contains(r#""description":{"text":"Unknown server address"}"#)
+    );
+    assert!(reply.ends_with(&PING), "{reply:?}");
+}
+
+/// What a client asking for the server list status sends, ping included.
+fn status_ping(host: &str) -> Vec<u8> {
+    let mut sent = handshake(host, 1);
+    sent.extend_from_slice(&[1, 0]);
+    sent.extend_from_slice(&PING);
+    sent
+}
+
+#[test]
+fn minecraft_wildcard_host() {
+    let (named, named_data) = tcp_capture("127.0.0.1");
+    let (fallback, fallback_data) = tcp_capture("127.0.0.1");
+    let listen = free_port("127.0.0.1");
+    let edge = format!(r#"[{{"id":"mc","protocol":"tcp","listen":["{listen}"]}}]"#);
+    let agent = format!(
+        r#"[{{"id":"mc","protocol":"minecraft","hosts":{{
+            "play.example.com":[{{"address":"{named}"}}],
+            "*":[{{"address":"{fallback}"}}]}}}}]"#
+    );
+    let _setup = setup("127.0.0.1", &edge, &agent);
+    for (host, captured) in [
+        ("play.example.com", named_data),
+        ("203.0.113.7", fallback_data),
+    ] {
+        let sent = handshake(host, 1);
+        let mut client = connect(listen);
+        client.write_all(&sent).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(captured.recv_timeout(TIMEOUT).unwrap(), sent, "{host}");
+    }
+}
+
+#[test]
+fn udp_round_trip() {
+    let backend = udp_echo("127.0.0.1");
+    let listen = free_port("127.0.0.1");
+    let edge = format!(r#"[{{"id":"game","protocol":"udp","listen":["{listen}"]}}]"#);
+    let agent =
+        format!(r#"[{{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#);
+    let _setup = setup("127.0.0.1", &edge, &agent);
+
+    let clients: Vec<_> = (0..8u8)
+        .map(|n| {
+            thread::spawn(move || {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                for size in [1, 100, 1400, 8000, 65000] {
+                    let payload: Vec<u8> = (0..size).map(|i: u32| (i as u8) ^ n).collect();
+                    assert_eq!(udp_exchange(&socket, listen, &payload), payload);
+                }
+            })
+        })
+        .collect();
+    for client in clients {
+        client.join().unwrap();
+    }
+}
+
+#[test]
+fn udp_fails_over_to_next_priority() {
+    let (high, low) = (udp_echo("127.0.0.1"), udp_port_echo());
+    let dead = free_port("127.0.0.1");
+    let listen = free_port("127.0.0.1");
+    let edge = format!(r#"[{{"id":"game","protocol":"udp","listen":["{listen}"]}}]"#);
+    let agent = format!(
+        r#"[{{"id":"game","protocol":"udp","upstreams":[{{"address":"{low}","priority":1}},
+            {{"address":"{dead}","priority":10}},{{"address":"{high}","priority":5}}]}}]"#
+    );
+    let _setup = setup("127.0.0.1", &edge, &agent);
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(udp_exchange(&socket, listen, b"ping"), b"ping");
+}
+
+#[test]
+fn udp_dual_stack_listener() {
+    if !ipv6_available() {
+        return;
+    }
+    let backend = udp_echo("127.0.0.1");
+    let listen: SocketAddr = format!("[::]:{}", free_port("127.0.0.1").port())
+        .parse()
+        .unwrap();
+    let edge = format!(r#"[{{"id":"game","protocol":"udp","listen":["{listen}"]}}]"#);
+    let agent =
+        format!(r#"[{{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#);
+    let _setup = setup("127.0.0.1", &edge, &agent);
+    for client in ["127.0.0.1:0", "[::1]:0"] {
+        let socket = UdpSocket::bind(client).unwrap();
+        let to: SocketAddr = if client.starts_with('[') {
+            format!("[::1]:{}", listen.port())
+        } else {
+            format!("127.0.0.1:{}", listen.port())
+        }
+        .parse()
+        .unwrap();
+        assert_eq!(udp_exchange(&socket, to, b"ping"), b"ping");
+    }
+}
+
+#[test]
+fn udp_proxy_protocol_v2() {
+    let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+    backend.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    let listen = free_port("127.0.0.1");
+    let edge = format!(r#"[{{"id":"pp","protocol":"udp","listen":["{listen}"]}}]"#);
+    let agent = format!(
+        r#"[{{"id":"pp","protocol":"udp","upstreams":[{{"address":"{backend_addr}","proxy_protocol":"v2"}}]}}]"#
+    );
+    let _setup = setup("127.0.0.1", &edge, &agent);
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = client.local_addr().unwrap().port();
+    client.send_to(b"query", listen).unwrap();
+    let mut buf = [0; 2048];
+    let (n, flow) = backend.recv_from(&mut buf).unwrap();
+    let mut expected =
+        b"\r\n\r\n\0\r\nQUIT\n\x21\x12\x00\x0c\x7f\x00\x00\x01\x7f\x00\x00\x01".to_vec();
+    expected.extend_from_slice(&port.to_be_bytes());
+    expected.extend_from_slice(&listen.port().to_be_bytes());
+    expected.extend_from_slice(b"query");
+    assert_eq!(&buf[..n], expected);
+    backend.send_to(b"reply", flow).unwrap();
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let n = client.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"reply");
+}
+
+#[test]
+fn udp_flow_expires_and_reopens() {
+    let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+    backend.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    let listen = free_port("127.0.0.1");
+    let edge = format!(r#"[{{"id":"t","protocol":"udp","listen":["{listen}"]}}]"#);
+    let agent =
+        format!(r#"[{{"id":"t","protocol":"udp","upstreams":[{{"address":"{backend_addr}"}}]}}]"#);
+    let _setup = setup("127.0.0.1", &edge, &agent);
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut buf = [0; 64];
+    client.send_to(b"a", listen).unwrap();
+    let (_, first) = backend.recv_from(&mut buf).unwrap();
+    client.send_to(b"b", listen).unwrap();
+    let (_, same) = backend.recv_from(&mut buf).unwrap();
+    assert_eq!(first, same, "one client maps to one upstream socket");
+    // udp_timeout_secs is 2 and the sweep runs every second.
+    thread::sleep(Duration::from_millis(3500));
+    client.send_to(b"c", listen).unwrap();
+    let (_, reopened) = backend.recv_from(&mut buf).unwrap();
+    assert_ne!(first, reopened, "idle flow should have been closed");
+}
+
+fn read_byte(stream: &mut TcpStream) -> u8 {
+    let mut byte = [0];
+    stream.read_exact(&mut byte).unwrap();
+    byte[0]
+}
+
+#[test]
+fn agent_reloads_without_dropping_connections() {
+    let (a, b) = (tcp_echo("127.0.0.1", b"a"), tcp_echo("127.0.0.1", b"b"));
+    let listen = free_port("127.0.0.1");
+    let (edge, agent) = tcp_services("reload", listen, &format!(r#"[{{"address":"{a}"}}]"#));
+    let setup = setup("127.0.0.1", &edge, &agent);
+    let mut before = connect(listen);
+    assert_eq!(read_byte(&mut before), b'a');
+
+    let (_, agent) = tcp_services("reload", listen, &format!(r#"[{{"address":"{b}"}}]"#));
+    let services = format!(r#""services":{agent}"#);
+    setup.agent.reload(&agent_config(setup.tunnel, &services));
+    setup.agent.wait_for("configuration reloaded");
+    assert_eq!(read_byte(&mut connect(listen)), b'b');
+    before.write_all(b"x").unwrap();
+    assert_eq!(
+        read_byte(&mut before),
+        b'x',
+        "open connections keep their upstream"
+    );
+
+    setup.agent.reload(r#"{"role":"agent"}"#);
+    setup.agent.wait_for("reload:");
+    assert_eq!(read_byte(&mut connect(listen)), b'b');
+}
+
+/// Answers every datagram with the port it came from.
+fn udp_port_echo() -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    thread::spawn(move || {
+        let mut buf = [0; 64];
+        while let Ok((_, peer)) = socket.recv_from(&mut buf) {
+            let _ = socket.send_to(&peer.port().to_be_bytes(), peer);
+        }
+    });
+    addr
+}
+
+#[test]
+fn udp_evicts_quiet_flows_when_full() {
+    let backend = udp_port_echo();
+    let listen = free_port("127.0.0.1");
+    let edge = format!(r#"[{{"id":"game","protocol":"udp","listen":["{listen}"]}}]"#);
+    let agent = format!(
+        r#""udp_max_flows":2,"services":[
+            {{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#
+    );
+    let _setup = setup_with("127.0.0.1", &edge, &agent);
+    let [active, quiet, new] = [(); 3].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
+    let active_port = udp_exchange(&active, listen, b"a");
+    let quiet_port = udp_exchange(&quiet, listen, b"q");
+    // The older flow is the active one: the quiet one goes first all the same.
+    thread::sleep(Duration::from_millis(50));
+    udp_exchange(&active, listen, b"a");
+    udp_exchange(&new, listen, b"n");
+    assert_eq!(udp_exchange(&active, listen, b"a"), active_port);
+    assert_ne!(udp_exchange(&quiet, listen, b"q"), quiet_port);
+}
+
+/// Reads everything a Minecraft client gets back after sending `sent`.
+fn minecraft_reply(addr: SocketAddr, sent: &[u8]) -> Vec<u8> {
+    let mut client = connect(addr);
+    client.write_all(sent).unwrap();
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn edge_routes_to_several_agents() {
+    let (lobby, lobby_data) = tcp_capture("127.0.0.1");
+    let (survival, survival_data) = tcp_capture("127.0.0.1");
+    let (echo, ports) = (udp_echo("127.0.0.1"), udp_port_echo());
+    let agent = |upstream: SocketAddr, udp: SocketAddr| {
+        let tunnel = free_port("127.0.0.1");
+        let services = format!(
+            r#""services":[
+                {{"id":"mc","protocol":"minecraft","hosts":{{"*":[{{"address":"{upstream}"}}]}}}},
+                {{"id":"game","protocol":"udp","upstreams":[{{"address":"{udp}"}}]}}]"#
+        );
+        (
+            spawn(&agent_config(tunnel, &services), "tunnel listening"),
+            tunnel,
+        )
+    };
+    let ((_a, a), (_b, b)) = (agent(lobby, echo), agent(survival, ports));
+    let (mc, game_a, game_b) = (
+        free_port("127.0.0.1"),
+        free_port("127.0.0.1"),
+        free_port("127.0.0.1"),
+    );
+    let _edge = spawn(
+        &format!(
+            r#"{{"role":"edge","agents":{{"a":"{a}","b":"{b}"}},"services":[
+                {{"id":"mc","protocol":"minecraft","listen":["{mc}"],"agent":"a",
+                  "hosts":{{"Survival.example.com":"b"}}}},
+                {{"id":"game","protocol":"udp","listen":["{game_a}"],"agent":"a"}},
+                {{"id":"game","protocol":"udp","listen":["{game_b}"],"agent":"b"}}]}}"#
+        ),
+        "listening on",
+    );
+
+    for (host, captured) in [
+        ("survival.example.com", survival_data),
+        ("lobby", lobby_data),
+    ] {
+        let sent = handshake(host, 2);
+        let mut client = connect(mc);
+        client.write_all(&sent).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(captured.recv_timeout(TIMEOUT).unwrap(), sent, "{host}");
+    }
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(udp_exchange(&socket, game_a, b"ping"), b"ping");
+    assert_eq!(udp_exchange(&socket, game_b, b"ping").len(), 2);
+}
+
+#[test]
+fn edge_tells_minecraft_players_when_the_agent_is_down() {
+    let (listen, nobody) = (free_port("127.0.0.1"), free_port("127.0.0.1"));
+    let services = format!(r#"[{{"id":"mc","protocol":"minecraft","listen":["{listen}"]}}]"#);
+    let _edge = spawn(&edge_config(nobody, &services), "listening on");
+
+    let reply = minecraft_reply(listen, &handshake("play.example.com", 2));
+    assert!(String::from_utf8_lossy(&reply).contains("Server unavailable"));
+    let reply = minecraft_reply(listen, &status_ping("play.example.com"));
+    assert!(String::from_utf8_lossy(&reply).contains("Server unavailable"));
+    assert!(reply.ends_with(&PING), "{reply:?}");
+}
+
+#[test]
+fn edge_reloads_without_dropping_connections() {
+    let (tcp, udp) = (tcp_echo("127.0.0.1", b""), udp_echo("127.0.0.1"));
+    let [before, after, kept, added] = [(); 4].map(|()| free_port("127.0.0.1"));
+    let agent = format!(
+        r#"[{{"id":"echo","protocol":"tcp","upstreams":[{{"address":"{tcp}"}}]}},
+            {{"id":"echo","protocol":"udp","upstreams":[{{"address":"{udp}"}}]}}]"#
+    );
+    let edge = format!(
+        r#"[{{"id":"echo","protocol":"tcp","listen":["{before}"]}},
+            {{"id":"echo","protocol":"udp","listen":["{kept}"]}}]"#
+    );
+    let setup = setup("127.0.0.1", &edge, &agent);
+    let mut open = connect(before);
+    // Accepted for sure: connections still queued when their listener closes are reset.
+    open.write_all(b"x").unwrap();
+    assert_eq!(read_byte(&mut open), b'x');
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(udp_exchange(&socket, kept, b"ping"), b"ping");
+
+    let edge = format!(
+        r#"[{{"id":"echo","protocol":"tcp","listen":["{after}"]}},
+            {{"id":"echo","protocol":"udp","listen":["{kept}","{added}"]}}]"#
+    );
+    setup.edge.reload(&edge_config(setup.tunnel, &edge));
+    setup.edge.wait_for("configuration reloaded");
+    open.write_all(b"x").unwrap();
+    assert_eq!(read_byte(&mut open), b'x', "open connections stay");
+    assert_tcp_echo(after, 100);
+    assert_eq!(udp_exchange(&socket, kept, b"ping"), b"ping");
+    assert_eq!(udp_exchange(&socket, added, b"ping"), b"ping");
+    let deadline = Instant::now() + TIMEOUT;
+    while TcpStream::connect(before).is_ok() {
+        assert!(Instant::now() < deadline, "{before} still listening");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    setup.edge.reload(r#"{"role":"edge"}"#);
+    setup.edge.wait_for("reload:");
+    assert_tcp_echo(after, 100);
+}
