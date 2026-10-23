@@ -38,22 +38,33 @@ impl Batch {
         &self.bufs[i * self.size..i * self.size + self.len(i)]
     }
 
+    /// Points the first `count` messages at their buffers, right before a call:
+    /// writing a buffer through a reference would invalidate older pointers.
     fn prepare(&mut self, count: usize, len: usize, names: bool) {
-        for i in 0..count {
-            self.iovs[i] = libc::iovec {
-                iov_base: self.bufs[i * self.size..].as_mut_ptr().cast(),
-                iov_len: len,
-            };
-            let hdr = &mut self.msgs[i].msg_hdr;
-            hdr.msg_iov = &raw mut self.iovs[i];
-            hdr.msg_iovlen = 1;
-            if names {
-                hdr.msg_name = (&raw mut self.names[i]).cast();
-                hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
-            } else {
-                hdr.msg_name = ptr::null_mut();
-                hdr.msg_namelen = 0;
+        let (bufs, iovs, addrs) = (
+            self.bufs.as_mut_ptr(),
+            self.iovs.as_mut_ptr(),
+            self.names.as_mut_ptr(),
+        );
+        for (i, msg) in self.msgs[..count].iter_mut().enumerate() {
+            let hdr = &mut msg.msg_hdr;
+            // SAFETY: `i` is within every buffer.
+            unsafe {
+                iovs.add(i).write(libc::iovec {
+                    iov_base: bufs.add(i * self.size).cast(),
+                    iov_len: len,
+                });
+                hdr.msg_iov = iovs.add(i);
+                (hdr.msg_name, hdr.msg_namelen) = if names {
+                    (
+                        addrs.add(i).cast(),
+                        size_of::<libc::sockaddr_storage>() as _,
+                    )
+                } else {
+                    (ptr::null_mut(), 0)
+                };
             }
+            hdr.msg_iovlen = 1;
         }
     }
 
@@ -77,8 +88,11 @@ impl Batch {
     /// Echoes the `n` messages just received with sender names back to their senders:
     /// buffers and names are already in place.
     pub fn send_back(&mut self, fd: RawFd, n: usize) {
+        let iovs = self.iovs.as_mut_ptr();
         for i in 0..n {
-            self.iovs[i].iov_len = self.len(i);
+            // SAFETY: `i` is within the buffer; written through the pointers the
+            // messages hold, which keeps them valid.
+            unsafe { (*iovs.add(i)).iov_len = self.len(i) };
         }
         self.send(fd, n);
     }

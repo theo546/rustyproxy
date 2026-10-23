@@ -4,8 +4,10 @@
 //! [`Packer`]: WireGuard and phantun pay per packet, not per byte. Packing only uses
 //! what one receive call returned, so it never delays anything.
 //!
-//! Message headers point into boxed buffers, which never move: they are set up once,
-//! and each call only resets what the kernel overwrites.
+//! Message headers point into buffers, which never move. Under Rust's aliasing
+//! rules, writing a buffer through a reference invalidates older pointers into it:
+//! receive buffers, which only the kernel writes, are pointed to once, from
+//! `Vec::as_mut_ptr`; send buffers, written between calls, right before each call.
 
 use std::collections::HashMap;
 use std::io;
@@ -32,7 +34,7 @@ const DRAIN_ROUNDS: usize = 4;
 struct Control([u8; CONTROL]);
 
 /// All-zero values of the C structs below are valid.
-fn zeroed_slice<T>(len: usize) -> Box<[T]> {
+fn zeroed_vec<T>(len: usize) -> Vec<T> {
     // SAFETY: only called with plain C structs, for which all-zero is valid.
     (0..len).map(|_| unsafe { zeroed() }).collect()
 }
@@ -105,11 +107,11 @@ impl Epoll {
 }
 
 pub struct RecvBatch {
-    data: Box<[u8]>,
-    msgs: Box<[libc::mmsghdr]>,
-    iovs: Box<[libc::iovec]>,
-    names: Box<[libc::sockaddr_in6]>,
-    controls: Box<[Control]>,
+    data: Vec<u8>,
+    msgs: Vec<libc::mmsghdr>,
+    iovs: Vec<libc::iovec>,
+    names: Vec<libc::sockaddr_in6>,
+    controls: Vec<Control>,
     /// Messages filled by the last call.
     filled: usize,
 }
@@ -117,23 +119,28 @@ pub struct RecvBatch {
 impl RecvBatch {
     pub fn new() -> Self {
         let mut batch = Self {
-            data: vec![0; BATCH * SLOT].into_boxed_slice(),
-            msgs: zeroed_slice(BATCH),
-            iovs: zeroed_slice(BATCH),
-            names: zeroed_slice(BATCH),
-            controls: zeroed_slice(BATCH),
+            data: vec![0; BATCH * SLOT],
+            msgs: zeroed_vec(BATCH),
+            iovs: zeroed_vec(BATCH),
+            names: zeroed_vec(BATCH),
+            controls: zeroed_vec(BATCH),
             filled: BATCH,
         };
-        for i in 0..BATCH {
-            batch.iovs[i] = libc::iovec {
-                iov_base: batch.data[i * SLOT..].as_mut_ptr().cast(),
-                iov_len: SLOT,
-            };
-            let hdr = &mut batch.msgs[i].msg_hdr;
-            hdr.msg_name = (&raw mut batch.names[i]).cast();
-            hdr.msg_iov = &raw mut batch.iovs[i];
+        let (data, iovs) = (batch.data.as_mut_ptr(), batch.iovs.as_mut_ptr());
+        let (names, controls) = (batch.names.as_mut_ptr(), batch.controls.as_mut_ptr());
+        for (i, msg) in batch.msgs.iter_mut().enumerate() {
+            let hdr = &mut msg.msg_hdr;
+            // SAFETY: `i` is within every buffer.
+            unsafe {
+                iovs.add(i).write(libc::iovec {
+                    iov_base: data.add(i * SLOT).cast(),
+                    iov_len: SLOT,
+                });
+                hdr.msg_iov = iovs.add(i);
+                hdr.msg_name = names.add(i).cast();
+                hdr.msg_control = controls.add(i).cast();
+            }
             hdr.msg_iovlen = 1;
-            hdr.msg_control = (&raw mut batch.controls[i]).cast();
         }
         batch
     }
@@ -209,30 +216,22 @@ pub struct Dest {
 /// Storage reused by [`SendBatch`] across event loop iterations.
 pub struct SendBuf {
     count: usize,
-    msgs: Box<[libc::mmsghdr]>,
+    msgs: Vec<libc::mmsghdr>,
     /// A prefix shared by the whole batch, then the payload.
-    iovs: Box<[[libc::iovec; 2]]>,
-    names: Box<[libc::sockaddr_in6]>,
-    controls: Box<[Control]>,
+    iovs: Vec<[libc::iovec; 2]>,
+    names: Vec<libc::sockaddr_in6>,
+    controls: Vec<Control>,
 }
 
 impl SendBuf {
     pub fn new() -> Self {
-        let mut buf = Self {
+        Self {
             count: 0,
-            msgs: zeroed_slice(SEND_CAPACITY),
-            iovs: zeroed_slice(SEND_CAPACITY),
-            names: zeroed_slice(SEND_CAPACITY),
-            controls: zeroed_slice(SEND_CAPACITY),
-        };
-        for i in 0..SEND_CAPACITY {
-            let hdr = &mut buf.msgs[i].msg_hdr;
-            hdr.msg_iov = buf.iovs[i].as_mut_ptr();
-            hdr.msg_iovlen = 2;
-            hdr.msg_name = (&raw mut buf.names[i]).cast();
-            hdr.msg_control = (&raw mut buf.controls[i]).cast();
+            msgs: zeroed_vec(SEND_CAPACITY),
+            iovs: zeroed_vec(SEND_CAPACITY),
+            names: zeroed_vec(SEND_CAPACITY),
+            controls: zeroed_vec(SEND_CAPACITY),
         }
-        buf
     }
 
     /// Datagrams queued on the returned batch borrow their payloads for `'a`.
@@ -279,11 +278,24 @@ impl<'a> SendBatch<'a> {
     pub fn flush(&mut self, fd: RawFd, prefix: &[u8]) -> Option<io::Error> {
         let buf = &mut *self.buf;
         let count = take(&mut buf.count);
-        for iovs in &mut buf.iovs[..count] {
-            iovs[0] = libc::iovec {
-                iov_base: prefix.as_ptr().cast_mut().cast(),
-                iov_len: prefix.len(),
-            };
+        let (iovs, names, controls) = (
+            buf.iovs.as_mut_ptr(),
+            buf.names.as_mut_ptr(),
+            buf.controls.as_mut_ptr(),
+        );
+        for (i, msg) in buf.msgs[..count].iter_mut().enumerate() {
+            let hdr = &mut msg.msg_hdr;
+            // SAFETY: `i` is within every buffer.
+            unsafe {
+                (*iovs.add(i))[0] = libc::iovec {
+                    iov_base: prefix.as_ptr().cast_mut().cast(),
+                    iov_len: prefix.len(),
+                };
+                hdr.msg_iov = iovs.add(i).cast();
+                hdr.msg_name = names.add(i).cast();
+                hdr.msg_control = controls.add(i).cast();
+            }
+            hdr.msg_iovlen = 2;
         }
         // SAFETY: payloads are borrowed for `'a` and `prefix` for the call; everything
         // else lives in `buf`.
@@ -294,7 +306,7 @@ impl<'a> SendBatch<'a> {
 /// Packs records (header, payload length, payload) into datagrams that reach their
 /// destination unfragmented. A record larger than that travels alone.
 pub struct Packer {
-    data: Box<[u8]>,
+    data: Vec<u8>,
     count: usize,
     /// Datagram still accepting records, per destination.
     open: Vec<(SocketAddr, usize)>,
@@ -302,33 +314,25 @@ pub struct Packer {
     limits: HashMap<SocketAddr, usize>,
     measured: Instant,
     v6: bool,
-    msgs: Box<[libc::mmsghdr]>,
-    iovs: Box<[libc::iovec]>,
-    names: Box<[libc::sockaddr_in6]>,
+    msgs: Vec<libc::mmsghdr>,
+    iovs: Vec<libc::iovec>,
+    names: Vec<libc::sockaddr_in6>,
 }
 
 impl Packer {
     /// `v6` tells whether the socket datagrams will be sent on is `AF_INET6`.
     pub fn new(v6: bool) -> Self {
-        let mut packer = Self {
-            data: vec![0; BATCH * SLOT].into_boxed_slice(),
+        Self {
+            data: vec![0; BATCH * SLOT],
             count: 0,
             open: Vec::new(),
             limits: HashMap::new(),
             measured: Instant::now(),
             v6,
-            msgs: zeroed_slice(BATCH),
-            iovs: zeroed_slice(BATCH),
-            names: zeroed_slice(BATCH),
-        };
-        for i in 0..BATCH {
-            packer.iovs[i].iov_base = packer.data[i * SLOT..].as_mut_ptr().cast();
-            let hdr = &mut packer.msgs[i].msg_hdr;
-            hdr.msg_iov = &raw mut packer.iovs[i];
-            hdr.msg_iovlen = 1;
-            hdr.msg_name = (&raw mut packer.names[i]).cast();
+            msgs: zeroed_vec(BATCH),
+            iovs: zeroed_vec(BATCH),
+            names: zeroed_vec(BATCH),
         }
-        packer
     }
 
     pub fn push(&mut self, fd: RawFd, dest: SocketAddr, header: &[u8], payload: &[u8]) {
@@ -371,6 +375,21 @@ impl Packer {
     }
 
     pub fn flush(&mut self, fd: RawFd) {
+        let (data, iovs, names) = (
+            self.data.as_mut_ptr(),
+            self.iovs.as_mut_ptr(),
+            self.names.as_mut_ptr(),
+        );
+        for (i, msg) in self.msgs[..self.count].iter_mut().enumerate() {
+            let hdr = &mut msg.msg_hdr;
+            // SAFETY: `i` is within every buffer.
+            unsafe {
+                (*iovs.add(i)).iov_base = data.add(i * SLOT).cast();
+                hdr.msg_iov = iovs.add(i);
+                hdr.msg_name = names.add(i).cast();
+            }
+            hdr.msg_iovlen = 1;
+        }
         // SAFETY: messages `0..count` point into buffers owned by `self`.
         if let Some(e) = unsafe { send_all(fd, &mut self.msgs[..self.count]) } {
             debug!("tunnel send: {e}");
