@@ -371,6 +371,16 @@ cargo test --workspace
 VMs to check what upstreams see over IPv4 and IPv6, that agent and edge reload
 without restarting, and that the edge limits a connection flood.
 
+Miri runs the unit tests under both of its aliasing models. It cannot make system
+calls: those of `src/udp.rs` go to a stand-in kernel, `src/udp/kernel.rs`, which
+reads and writes through message headers as Linux does, and tests needing real
+sockets are skipped.
+
+```sh
+nix develop .#miri -c cargo miri test --bin rustyproxy
+MIRIFLAGS=-Zmiri-tree-borrows nix develop .#miri -c cargo miri test --bin rustyproxy
+```
+
 Dependencies: `tokio` (TCP and timers), `socket2` (socket options; also used by
 tokio), `libc` (`splice`, `recvmmsg`, `sendmmsg`, `epoll`, `sigwait`), `serde` and
 `serde_json` (configuration). With their own dependencies that makes 16 crates

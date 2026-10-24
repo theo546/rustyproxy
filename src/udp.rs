@@ -22,8 +22,16 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use libc::c_int;
+#[cfg(not(miri))]
+use libc::recvmmsg;
 
+#[cfg(miri)]
+use self::kernel::{recvmmsg, sendmmsg};
 use crate::{net, proto};
+
+/// Under Miri, which cannot make system calls, a stand-in kernel.
+#[cfg(miri)]
+mod kernel;
 
 pub const BATCH: usize = 64;
 const SLOT: usize = 1 << 16;
@@ -163,7 +171,7 @@ impl RecvBatch {
         }
         // SAFETY: every header points at live buffers of the advertised sizes.
         let n = unsafe {
-            libc::recvmmsg(
+            recvmmsg(
                 fd,
                 self.msgs.as_mut_ptr(),
                 BATCH as _,
@@ -556,20 +564,8 @@ unsafe fn send_all(
 ) {
     let mut sent = 0;
     while sent < msgs.len() {
-        let rest = &mut msgs[sent..];
-        // The system call itself: on 64-bit targets, musl's `sendmmsg` makes one
-        // `sendmsg` per message. Its headers have padding fields, which the zeroed
-        // buffers leave at 0, so they have the kernel's layout.
         // SAFETY: guaranteed by the caller.
-        let n = unsafe {
-            libc::syscall(
-                libc::SYS_sendmmsg,
-                libc::c_long::from(fd),
-                rest.as_mut_ptr(),
-                rest.len(),
-                libc::c_long::from(libc::MSG_DONTWAIT),
-            )
-        };
+        let n = unsafe { sendmmsg(fd, &mut msgs[sent..]) };
         if let Ok(n) = usize::try_from(n) {
             sent += n;
             continue;
@@ -580,6 +576,26 @@ unsafe fn send_all(
         }
         failed(sent, error);
         sent += 1;
+    }
+}
+
+/// The system call itself: on 64-bit targets, musl's `sendmmsg` makes one `sendmsg`
+/// per message. Its headers have padding fields, which the zeroed buffers leave at 0,
+/// so they have the kernel's layout.
+///
+/// # Safety
+/// Every message must point at buffers that stay valid for the duration of the call.
+#[cfg(not(miri))]
+unsafe fn sendmmsg(fd: RawFd, msgs: &mut [libc::mmsghdr]) -> libc::c_long {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        libc::syscall(
+            libc::SYS_sendmmsg,
+            libc::c_long::from(fd),
+            msgs.as_mut_ptr(),
+            msgs.len(),
+            libc::c_long::from(libc::MSG_DONTWAIT),
+        )
     }
 }
 
@@ -676,6 +692,7 @@ mod tests {
     /// Datagrams already queued come out of one call, each with its source and the
     /// address it was sent to; twice, as the headers are reset between calls.
     #[test]
+    #[cfg_attr(miri, ignore = "real sockets")]
     fn receives_batches() {
         let mut batch = RecvBatch::new();
         for ip in ["127.0.0.1:0", "[::1]:0"] {
@@ -704,6 +721,7 @@ mod tests {
     /// Runs of one size to one destination leave as GSO messages: a socket without GRO
     /// gets them one by one, a socket with it as fewer messages, split again here.
     #[test]
+    #[cfg_attr(miri, ignore = "real sockets")]
     fn sends_and_receives_runs_whole() {
         let tunnel = UdpSocket::bind("127.0.0.1:0").unwrap();
         let plain = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -781,6 +799,7 @@ mod tests {
     /// Small records to one agent, large ones to another: each gets its own
     /// datagrams, filled up to the path MTU, and every record comes out unchanged.
     #[test]
+    #[cfg_attr(miri, ignore = "real sockets")]
     fn packs_records_per_destination() {
         let tunnel = UdpSocket::bind("127.0.0.1:0").unwrap();
         let agents = [(); 2].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());

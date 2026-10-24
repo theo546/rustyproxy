@@ -1,10 +1,21 @@
 {
   description = "TCP/UDP game proxy: a public edge forwards traffic to private agents over WireGuard links";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Nightly Rust for Miri, which nixpkgs does not package.
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+    }:
     let
       forAllSystems = nixpkgs.lib.genAttrs [
         "x86_64-linux"
@@ -37,6 +48,28 @@
               pkgs.clippy
               pkgs.rustc
               pkgs.rustfmt
+            ];
+          };
+
+        # `cargo miri test --bin rustyproxy`, see the README.
+        miri =
+          let
+            pkgs = import nixpkgs {
+              inherit system;
+              overlays = [ rust-overlay.overlays.default ];
+            };
+          in
+          pkgs.mkShell {
+            packages = [
+              (pkgs.rust-bin.selectLatestNightlyWith (
+                toolchain:
+                toolchain.minimal.override {
+                  extensions = [
+                    "miri"
+                    "rust-src"
+                  ];
+                }
+              ))
             ];
           };
       });
