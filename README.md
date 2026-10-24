@@ -41,10 +41,15 @@ carrying the service, the client address and the address the client reached:
 - **UDP threads**: the edge runs `udp_threads` lanes; the kernel spreads clients over
   them, and each has its own tunnel socket and a thread each way, or one for both
   on a single CPU, where it packs better. The agent hands each lane to one of its
-  threads, one per CPU, which owns those flows both ways. All of them batch with
-  `recvmmsg`/`sendmmsg`, send runs of datagrams of one size to one destination as a
-  single UDP GSO message, and get runs the kernel coalesced (GRO): the network stack
-  is crossed once per run rather than once per datagram.
+  threads, one per CPU, which owns those flows both ways. A thread busy more than
+  three quarters of the time gives flows away, sockets and all, to the threads with
+  the most room left: it then hands them the flows' datagrams, and gets the replies
+  back to pack them with the lane's others. A single lane thus uses as many of the
+  agent's threads as its load needs, and only then, as datagrams handed over cost
+  more. All of them batch with `recvmmsg`/`sendmmsg`, send runs of datagrams of one
+  size to one destination as a single UDP GSO message, and get runs the kernel
+  coalesced (GRO): the network stack is crossed once per run rather than once per
+  datagram.
 
 An agent trusts whatever reaches its tunnel address: anyone able to send it traffic
 can reach its upstreams, with any client address. Bind it to the WireGuard address
@@ -139,7 +144,7 @@ on hosts with several addresses.
 | `mark` | Firewall mark of transparent sockets, which routes their replies back: see [Transparent upstreams](#transparent-upstreams). |
 | `udp_timeout_secs` | Idle time after which a UDP flow is closed. Default 60. |
 | `udp_max_flows` | Open UDP flows at most, all services and threads together, default 16384. Beyond, the thread that needs room closes the half of its flows quiet the longest, which spares players: they send all the time. |
-| `udp_threads` | UDP threads, one per CPU by default. Each edge lane keeps one busy. Changes on restart. |
+| `udp_threads` | UDP threads, one per CPU by default. Each edge lane has one, which hands flows over to the others when busy. Changes on restart. |
 | `services[].protocol` | `tcp`, `udp` or `minecraft`. |
 | `services[].upstreams` | For `tcp` and `udp`. |
 | `services[].hosts` | For `minecraft`: upstreams by hostname, case-insensitive. `"*"` catches every other hostname, including players connecting by IP address. |

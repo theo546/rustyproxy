@@ -188,6 +188,11 @@ impl RecvBatch {
         &self.data[i * SLOT..i * SLOT + self.msgs[i].msg_len as usize]
     }
 
+    /// Where all messages are, at their own offset.
+    pub fn buffer(&self) -> &[u8] {
+        &self.data
+    }
+
     /// The datagrams of message `i`: GRO coalesces datagrams of one size, the last
     /// possibly shorter.
     pub fn datagrams(&self, i: usize) -> impl Iterator<Item = &[u8]> {

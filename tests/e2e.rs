@@ -1,11 +1,12 @@
 //! Runs a real edge and agent on loopback and checks what upstreams and clients see.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,8 +25,8 @@ struct Proxy {
 }
 
 impl Proxy {
-    /// Waits until the proxy logs a line containing `text`.
-    fn wait_for(&self, text: &str) {
+    /// Waits until the proxy logs a line containing `text`, and returns it.
+    fn wait_for(&self, text: &str) -> String {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -34,7 +35,7 @@ impl Proxy {
                 .recv_timeout(left)
                 .unwrap_or_else(|_| panic!("proxy never logged {text:?}"));
             if line.contains(text) {
-                return;
+                return line;
             }
         }
     }
@@ -681,9 +682,75 @@ fn udp_evicts_quiet_flows_when_full() {
     assert_ne!(udp_exchange(&quiet, listen, b"q"), quiet_port);
 }
 
+/// An edge with the default single lane, listening for a UDP service `game`.
+fn one_lane_edge(tunnel: SocketAddr, listen: SocketAddr) -> String {
+    format!(
+        r#"{{"role":"edge","agents":{{"a":"{tunnel}"}},"services":[
+            {{"id":"game","protocol":"udp","listen":["{listen}"]}}]}}"#
+    )
+}
+
+#[test]
+fn udp_hands_flows_over_when_busy() {
+    // On one CPU, clients sending as fast as they can keep busy the agent's thread
+    // that the edge's single lane reaches: it gives some of their flows away to its
+    // other threads, sockets and all, then takes them back once they close.
+    let backend = udp_port_echo();
+    let (listen, tunnel) = (free_port("127.0.0.1"), free_port("127.0.0.1"));
+    let agent = format!(
+        r#""udp_threads":4,"services":[
+            {{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#
+    );
+    let agent = on_one_cpu(|| spawn(&agent_config(tunnel, &agent), "tunnel listening"));
+    let _edge = spawn(&one_lane_edge(tunnel, listen), "listening on");
+    let thread = |line: String| line.rsplit_once(" on ").unwrap().1.to_owned();
+    let clients: Arc<[UdpSocket]> = (0..16)
+        .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let ports: Vec<_> = (clients.iter())
+        .map(|client| udp_exchange(client, listen, b"x"))
+        .collect();
+    let home = thread(agent.wait_for("game: udp flow"));
+
+    let (stop, flooding) = (Arc::new(AtomicBool::new(false)), clients.clone());
+    let flood = {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            let mut buf = [0; 64];
+            while !stop.load(Relaxed) {
+                for client in flooding.iter() {
+                    client.set_nonblocking(true).unwrap();
+                    let _ = client.send_to(&buf, listen);
+                    while client.recv(&mut buf).is_ok() {}
+                }
+            }
+        })
+    };
+    agent.wait_for("flows handed over");
+    stop.store(true, Relaxed);
+    flood.join().unwrap();
+    for (client, port) in clients.iter().zip(&ports) {
+        assert_eq!(
+            &udp_exchange(client, listen, b"x"),
+            port,
+            "a flow changed sockets"
+        );
+    }
+
+    thread::sleep(Duration::from_millis(3500));
+    for client in clients.iter() {
+        udp_exchange(client, listen, b"x");
+    }
+    let reopened: HashSet<_> = (0..clients.len())
+        .map(|_| thread(agent.wait_for("game: udp flow")))
+        .collect();
+    assert_eq!(reopened, HashSet::from([home]));
+}
+
 #[test]
 fn udp_flow_limit_counts_all_threads() {
-    // One edge lane: the agent steers all its flows to the same of its four threads.
+    // One edge lane: under light load, all its flows stay on the same of the agent's
+    // four threads.
     let backend = udp_port_echo();
     let (listen, tunnel) = (free_port("127.0.0.1"), free_port("127.0.0.1"));
     let agent = format!(
@@ -691,11 +758,7 @@ fn udp_flow_limit_counts_all_threads() {
             {{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#
     );
     let _agent = spawn(&agent_config(tunnel, &agent), "tunnel listening");
-    let edge = format!(
-        r#"{{"role":"edge","agents":{{"a":"{tunnel}"}},"services":[
-            {{"id":"game","protocol":"udp","listen":["{listen}"]}}]}}"#
-    );
-    let _edge = spawn(&edge, "listening on");
+    let _edge = spawn(&one_lane_edge(tunnel, listen), "listening on");
     let clients = [(); 3].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
     let ports: Vec<_> = clients
         .iter()
