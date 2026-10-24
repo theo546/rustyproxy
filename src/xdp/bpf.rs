@@ -93,7 +93,11 @@ impl Map {
     }
 
     pub fn insert<K, V>(&self, key: &K, value: &V) -> io::Result<()> {
-        self.elem(MAP_UPDATE_ELEM, key, ptr::from_ref(value).addr())
+        self.elem(
+            MAP_UPDATE_ELEM,
+            key,
+            ptr::from_ref(value).expose_provenance(),
+        )
     }
 
     /// The kernel wants nothing but zeros past the key.
@@ -105,7 +109,7 @@ impl Map {
         let mut attr = MapElem {
             map_fd: self.0.as_raw_fd() as u32,
             pad: 0,
-            key: ptr::from_ref(key).addr() as u64,
+            key: ptr::from_ref(key).expose_provenance() as u64,
             value: value as u64,
             flags: 0,
         };
@@ -161,8 +165,8 @@ impl Program {
         let mut attr = ProgLoad {
             prog_type: PROG_TYPE_XDP,
             insn_cnt: insns.len() as u32,
-            insns: insns.as_ptr().addr() as u64,
-            license: license.as_ptr().addr() as u64,
+            insns: insns.as_ptr().expose_provenance() as u64,
+            license: license.as_ptr().expose_provenance() as u64,
             log_level: 0,
             log_size: 0,
             log_buf: 0,
@@ -176,8 +180,8 @@ impl Program {
             // Loaded again for the verifier to say why.
             let mut log = vec![0u8; 1 << 16];
             (attr.log_level, attr.log_size) = (1, log.len() as u32);
-            attr.log_buf = log.as_mut_ptr().addr() as u64;
-            let _ = bpf(PROG_LOAD, &mut attr);
+            attr.log_buf = log.as_mut_ptr().expose_provenance() as u64;
+            drop(create(PROG_LOAD, &mut attr));
             let text = String::from_utf8_lossy(&log);
             let last = text.trim_end_matches('\0').lines().last().unwrap_or("");
             io::Error::new(e.kind(), format!("{e}: {last}"))

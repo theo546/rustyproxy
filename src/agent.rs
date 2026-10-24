@@ -473,7 +473,7 @@ struct Flow {
     /// once it gave the flow away, hands over its records.
     home: usize,
     /// Number of the last of those records sent upstream.
-    seq: u32,
+    seq: u64,
     socket: UdpSocket,
     /// PROXY protocol v2 header prepended to every datagram, if requested.
     prefix: Vec<u8>,
@@ -499,7 +499,7 @@ struct Flows {
     free: Vec<usize>,
     /// Flows of other workers' lanes gone since last handed over: their home, key
     /// and last record.
-    closed: Vec<(usize, FlowKey, u32)>,
+    closed: Vec<(usize, FlowKey, u64)>,
     /// Past `udp_max_flows`, for flows to be evicted once the sends in flight
     /// complete: their sockets must stay open until then.
     full: bool,
@@ -579,7 +579,7 @@ impl Flows {
         epoll: &Epoll,
         io: &mut Io,
         home: usize,
-        records: &mut [(FlowKey, u32, Range<usize>)],
+        records: &mut [(FlowKey, u64, Range<usize>)],
         data: &[u8],
     ) {
         let now = now_ms();
@@ -646,7 +646,7 @@ impl Flows {
     }
 
     /// Tells the flow's home, if another worker, that it is gone after record `seq`.
-    fn gone(&mut self, home: usize, key: FlowKey, seq: u32) {
+    fn gone(&mut self, home: usize, key: FlowKey, seq: u64) {
         if home != self.index {
             self.closed.push((home, key, seq));
         }
@@ -712,7 +712,7 @@ struct Run<'a> {
     key: FlowKey,
     home: usize,
     /// Number of the last record.
-    seq: u32,
+    seq: u64,
     slot: Option<usize>,
     /// The first payload, queued with the second.
     first: Option<&'a [u8]>,
@@ -782,12 +782,12 @@ fn refused(error: &io::Error) -> bool {
 /// The flows a worker gave away, and to whom: their later records follow them, each
 /// numbered, until the new owner tells which was the last one before the flow closed.
 #[derive(Default)]
-struct Given(HashMap<FlowKey, (usize, u32)>);
+struct Given(HashMap<FlowKey, (usize, u64)>);
 
 impl Given {
     /// Where to hand over the records of `key`, if it was given away, and the number
     /// of the next one.
-    fn next(&mut self, key: &FlowKey) -> Option<(usize, u32)> {
+    fn next(&mut self, key: &FlowKey) -> Option<(usize, u64)> {
         // Most of the time, nothing was given away.
         if self.0.is_empty() {
             return None;
@@ -803,7 +803,7 @@ impl Given {
 
     /// `owner` closed `key` after record `seq`: unless more followed, which open it
     /// again over there, later ones open it here.
-    fn closed(&mut self, key: FlowKey, owner: usize, seq: u32) {
+    fn closed(&mut self, key: FlowKey, owner: usize, seq: u64) {
         if let Entry::Occupied(route) = self.0.entry(key)
             && *route.get() == (owner, seq)
         {
@@ -813,7 +813,7 @@ impl Given {
 
     /// Records from `seq` on never reached the owner of `key`: numbering goes on
     /// from the last that did.
-    fn dropped(&mut self, key: &FlowKey, seq: u32) {
+    fn dropped(&mut self, key: &FlowKey, seq: u64) {
         if let Some(route) = self.0.get_mut(key)
             && route.1 >= seq
         {
@@ -831,17 +831,17 @@ struct Parcel {
     flows: Vec<Flow>,
     /// Records for flows of the giver's lanes, numbered per flow, with their payload
     /// in `data`.
-    requests: Vec<(FlowKey, u32, Range<usize>)>,
+    requests: Vec<(FlowKey, u64, Range<usize>)>,
     /// Replies for edge lanes of the receiver: the lane, and the length of the header
     /// the payload follows in `data`.
     replies: Vec<(SocketAddr, usize, Range<usize>)>,
     data: Vec<u8>,
     /// Flows of the receiver's lanes gone, after which record.
-    closed: Vec<(FlowKey, u32)>,
+    closed: Vec<(FlowKey, u64)>,
 }
 
 impl Parcel {
-    fn request(&mut self, key: FlowKey, seq: u32, payload: &[u8]) {
+    fn request(&mut self, key: FlowKey, seq: u64, payload: &[u8]) {
         let start = self.data.len();
         self.data.extend_from_slice(payload);
         self.requests.push((key, seq, start..self.data.len()));
@@ -872,8 +872,8 @@ impl Parcel {
     }
 }
 
-/// What a mailbox holds at most; beyond, records are dropped, as a full socket
-/// buffer drops datagrams.
+/// Once a mailbox holds this much, its receiver is that far behind: records are
+/// dropped, as a full socket buffer drops datagrams.
 const MAILBOX_BYTES: usize = 4 << 20;
 
 /// Where workers leave parcels for one of them, woken up through an eventfd.
@@ -917,7 +917,7 @@ impl Mailbox {
     fn post(&self, from: usize, parcel: &mut Parcel) {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         let mut sent = queue.spare.pop().unwrap_or_default();
-        if queue.bytes + parcel.data.len() <= MAILBOX_BYTES {
+        if queue.bytes < MAILBOX_BYTES {
             swap(parcel, &mut sent);
         } else {
             swap(&mut parcel.flows, &mut sent.flows);
@@ -984,7 +984,7 @@ struct Worker {
     through_ring: (Vec<usize>, Vec<RawFd>),
     /// The records of a batch from the edges for flows kept here, with the range of
     /// their payload in the batch.
-    records: Vec<(FlowKey, u32, Range<usize>)>,
+    records: Vec<(FlowKey, u64, Range<usize>)>,
     given: Given,
     mailboxes: Arc<[Mailbox]>,
     /// What this worker has for each worker so far.

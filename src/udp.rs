@@ -205,16 +205,17 @@ impl RecvBatch {
     /// Receives a message on each of up to [`BATCH`] sockets, message `k` on `fds[k]`,
     /// all with a single system call; [`Self::result`] tells how each went.
     pub fn recv_each(&mut self, ring: &mut Ring, fds: &[RawFd]) {
-        let fds = &fds[..fds.len().min(BATCH)];
+        assert!(fds.len() <= BATCH, "more sockets than messages");
         self.reset();
         let msgs = self.msgs.as_mut_ptr();
-        for (k, &fd) in fds.iter().enumerate() {
-            // SAFETY: `k` is within the batch, whose buffers the message points at; the
-            // ring is done with them when `complete` returns, below.
-            unsafe { ring.push(Sqe::recvmsg(fd, &raw mut (*msgs.add(k)).msg_hdr, k as u64)) };
-        }
+        let entries = fds.iter().enumerate().map(|(k, &fd)| {
+            // SAFETY: `k` is within the batch.
+            let msg = unsafe { &raw mut (*msgs.add(k)).msg_hdr };
+            Sqe::recvmsg(fd, msg, k as u64)
+        });
         let results = &mut self.results;
-        ring.complete(|k, res| results[k as usize] = res);
+        // SAFETY: the messages point at buffers of the batch, which outlives the call.
+        unsafe { ring.run(entries, |k, res| results[k as usize] = res) };
         for (msg, &res) in self.msgs.iter_mut().zip(&self.results[..fds.len()]) {
             msg.msg_len = res.max(0) as _;
         }

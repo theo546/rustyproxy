@@ -20,7 +20,7 @@ pub struct Datagram<'a> {
 }
 
 /// The datagram `frame` carries, as the kernel would have taken it: `None` for a
-/// frame the XDP program would not pass, or with a wrong checksum. Senders on the
+/// frame that holds no UDP datagram whole, or with a wrong checksum. Senders on the
 /// same host leave the UDP checksum for the device to finish, which the kernel
 /// trusts, and so does this.
 pub fn parse(frame: &[u8]) -> Option<Datagram<'_>> {
@@ -40,7 +40,7 @@ pub fn parse(frame: &[u8]) -> Option<Datagram<'_>> {
             let udp = rest.get(..len.checked_sub(IPV4)?)?;
             sum.add(&ip[12..20]);
             sum.add(&[0, PROTOCOL_UDP]);
-            sum.add(&udp[4..6]);
+            sum.add(udp.get(4..6)?);
             let address = |at: usize| Ipv4Addr::new(ip[at], ip[at + 1], ip[at + 2], ip[at + 3]);
             (address(12).into(), address(16).into(), udp)
         }
@@ -282,6 +282,32 @@ mod tests {
         assert!(parse(&frame).is_some());
         frame[41] ^= 1;
         assert!(parse(&frame).is_none());
+    }
+
+    /// IP and UDP lengths that lie, with a header checksum that holds, as anyone can
+    /// send, in frames padded as Ethernet does and cut anywhere: never a panic.
+    #[test]
+    fn survives_lengths_that_lie() {
+        for (_, _, frame) in LINUX {
+            let original = hex(frame);
+            let v4 = original[12..14] == ETHERTYPE_IPV4;
+            for at in if v4 { [16, 38] } else { [18, 58] } {
+                for len in [0, 1, 7, 8, 20, 24, 25, 26, 27, 28, 40, 47, 48, 0xffff] {
+                    let mut frame = original.clone();
+                    frame[at..at + 2].copy_from_slice(&u16::to_be_bytes(len));
+                    if v4 {
+                        frame[24..26].fill(0);
+                        let mut header = Sum::default();
+                        header.add(&frame[14..34]);
+                        frame[24..26].copy_from_slice(&header.finish().to_be_bytes());
+                    }
+                    frame.resize(frame.len().max(60), 0);
+                    for end in 0..=frame.len() {
+                        let _ = parse(&frame[..end]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

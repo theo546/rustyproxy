@@ -65,9 +65,9 @@ impl Edge {
     }
 }
 
-/// Where a lane's AF_XDP sockets saw clients last: through which socket, and from
-/// which MAC address, where their replies go.
-type Neighbors = Arc<Mutex<HashMap<IpAddr, (usize, [u8; 6])>>>;
+/// Where a lane's AF_XDP sockets saw clients last, by client and the address it
+/// reached: through which socket, and from which MAC address, where replies go.
+type Neighbors = Arc<Mutex<HashMap<(IpAddr, IpAddr), (usize, [u8; 6])>>>;
 
 /// Clients remembered at most per lane; beyond, it starts over, replies going
 /// through the kernel until it sees them again.
@@ -234,19 +234,15 @@ impl Handle {
                 service.id, service.protocol, listener.addr
             );
         }
-        if let Some(xdp) = &self.xdp {
+        let xdp_listeners = self.xdp.is_some().then(|| {
             let listeners = slots.iter().flatten().map(|listener| {
                 let socket = socket2::SockRef::from(&listener.sockets[0]);
                 let dual_stack =
                     listener.addr.is_ipv6() && socket.only_v6().is_ok_and(|only| !only);
                 (listener.addr, dual_stack)
             });
-            let mut xdp = xdp.lock().unwrap_or_else(PoisonError::into_inner);
-            // The kernel keeps carrying what AF_XDP sockets do not get.
-            if let Err(e) = xdp.listen(listeners.collect()) {
-                warn!("xdp: {e}");
-            }
-        }
+            listeners.collect()
+        });
         *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(Edge {
             tcp: tcp
                 .iter()
@@ -255,6 +251,14 @@ impl Handle {
             udp: slots,
             agents: config.agents.values().copied().map(proto::unmap).collect(),
         });
+        // Once the lanes can find the new listeners of what AF_XDP sockets hand over.
+        if let (Some(xdp), Some(listeners)) = (&self.xdp, xdp_listeners) {
+            let mut xdp = xdp.lock().unwrap_or_else(PoisonError::into_inner);
+            // The kernel keeps carrying what AF_XDP sockets do not get.
+            if let Err(e) = xdp.listen(listeners) {
+                warn!("xdp: {e}");
+            }
+        }
         self.accepting.retain(|addr, task| {
             let keep = tcp.contains_key(addr);
             if !keep {
@@ -378,7 +382,7 @@ struct ToAgents {
     xdp: Vec<xdp::Rx>,
     /// Shared with the replies' thread, and what this one last put there.
     neighbors: Neighbors,
-    told: HashMap<IpAddr, (usize, [u8; 6])>,
+    told: HashMap<(IpAddr, IpAddr), (usize, [u8; 6])>,
 }
 
 impl ToAgents {
@@ -490,17 +494,20 @@ impl ToAgents {
             let Some((index, listener)) = edge.listener(datagram.destination) else {
                 return;
             };
-            let neighbor = (k, datagram.peer);
-            if told.get(&datagram.source.ip()) != Some(&neighbor) {
+            let (client, neighbor) = (
+                (datagram.source.ip(), datagram.destination.ip()),
+                (k, datagram.peer),
+            );
+            if told.get(&client) != Some(&neighbor) {
                 if told.len() == NEIGHBORS {
                     told.clear();
                 }
-                told.insert(datagram.source.ip(), neighbor);
+                told.insert(client, neighbor);
                 let mut shared = neighbors.lock().unwrap_or_else(PoisonError::into_inner);
                 if shared.len() >= NEIGHBORS {
                     shared.clear();
                 }
-                shared.insert(datagram.source.ip(), neighbor);
+                shared.insert(client, neighbor);
             }
             let record = Header::new(
                 index,
@@ -615,7 +622,8 @@ impl FromAgents {
             let payload = &self.batch.data(*i)[range.clone()];
             // Clients AF_XDP sockets saw get their replies through them, where the
             // frame fits and one is free.
-            if let Some(&(k, peer)) = neighbors.as_ref().and_then(|n| n.get(&header.client.ip())) {
+            let client = (header.client.ip(), header.local.ip());
+            if let Some(&(k, peer)) = neighbors.as_ref().and_then(|n| n.get(&client)) {
                 let tx = &mut self.xdp[k];
                 let macs = [peer, tx.mac];
                 if tx.send(|frame| frame::build(frame, macs, header.local, header.client, payload))
@@ -626,6 +634,8 @@ impl FromAgents {
             let socket = &listener.sockets[self.index];
             if sending.is_none_or(|(index, _)| index != header.listener) || out.is_full() {
                 if let Some((_, previous)) = sending {
+                    // Replies queued for AF_XDP came first, and leave first.
+                    self.xdp.iter_mut().for_each(xdp::Tx::flush);
                     out.flush(previous.as_raw_fd(), &[]);
                 }
                 sending = Some((header.listener, socket));
@@ -639,6 +649,7 @@ impl FromAgents {
             out.push(payload, Some(dest));
         }
         if let Some((_, socket)) = sending {
+            self.xdp.iter_mut().for_each(xdp::Tx::flush);
             out.flush(socket.as_raw_fd(), &[]);
         }
         drop(neighbors);

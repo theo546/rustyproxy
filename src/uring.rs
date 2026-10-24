@@ -4,7 +4,6 @@
 //! to the kernel once it returns.
 
 use std::io;
-use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::atomic::AtomicU32;
@@ -92,7 +91,7 @@ impl Sqe {
             ioprio: 0,
             fd,
             off: 0,
-            addr: msg.addr() as u64,
+            addr: msg.expose_provenance() as u64,
             len: 1,
             // Without it, the kernel would wait for room to send or for something to
             // receive, past the call.
@@ -218,15 +217,43 @@ impl Ring {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    pub fn is_full(&self) -> bool {
+    fn is_full(&self) -> bool {
         self.queued == self.entries
+    }
+
+    /// Forgets the entries queued but never submitted: those of a batch leaked rather
+    /// than dropped, whose buffers may be gone. Every batch starts with it.
+    fn rewind(&mut self) {
+        self.tail = self.tail.wrapping_sub(self.queued);
+        self.queued = 0;
+    }
+
+    /// Submits `entries`, and waits until all completed, passing the user data and
+    /// result of each to `done`.
+    ///
+    /// # Safety
+    /// What the entries point to must stay valid until it returns.
+    pub unsafe fn run(
+        &mut self,
+        entries: impl IntoIterator<Item = Sqe>,
+        mut done: impl FnMut(u64, i32),
+    ) {
+        self.rewind();
+        for sqe in entries {
+            if self.is_full() {
+                self.complete(&mut done);
+            }
+            // SAFETY: guaranteed by the caller, until `complete` below.
+            unsafe { self.push(sqe) };
+        }
+        self.complete(done);
     }
 
     /// Queues an entry, which [`Self::complete`] submits.
     ///
     /// # Safety
     /// What the entry points to must stay valid until then. The ring must not be full.
-    pub unsafe fn push(&mut self, sqe: Sqe) {
+    unsafe fn push(&mut self, sqe: Sqe) {
         debug_assert!(!self.is_full());
         let slot = (self.tail & self.sq_mask) as usize;
         // SAFETY: the mapping holds `entries` entries, of which the kernel uses none
@@ -238,7 +265,7 @@ impl Ring {
 
     /// Submits the entries queued and waits until all completed, passing the user data
     /// and result of each to `done`.
-    pub fn complete(&mut self, mut done: impl FnMut(u64, i32)) {
+    fn complete(&mut self, mut done: impl FnMut(u64, i32)) {
         let (mut submit, mut waiting) = (self.queued, self.queued);
         self.queued = 0;
         if waiting == 0 {
@@ -288,14 +315,10 @@ impl Ring {
     /// Datagrams to send, each on its own connected socket, pointing into buffers
     /// borrowed for `'a`: all complete before the batch is gone.
     pub fn sends(&mut self) -> Sends<'_> {
-        // Left by a batch that was leaked rather than dropped: their buffers may be
-        // gone, and the kernel never saw them.
-        self.tail = self.tail.wrapping_sub(self.queued);
-        self.queued = 0;
+        self.rewind();
         Sends {
             ring: self,
             failed: Vec::new(),
-            payloads: PhantomData,
         }
     }
 }
@@ -304,7 +327,6 @@ pub struct Sends<'a> {
     ring: &'a mut Ring,
     /// Tokens and errors of the sends that failed so far.
     failed: Vec<(u64, i32)>,
-    payloads: PhantomData<&'a [u8]>,
 }
 
 impl<'a> Sends<'a> {

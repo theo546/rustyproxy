@@ -25,8 +25,8 @@ use crate::mmap::Map;
 
 /// Missing from libc for musl.
 const AF_XDP: c_int = 44;
-/// Frames are as large as the kernel takes for the rest of a page: they hold
-/// standard Ethernet frames, after the room the kernel keeps in front of them.
+/// The smallest frames the kernel takes, which still hold a standard Ethernet frame
+/// after the room the kernel keeps in front of it.
 const FRAME: u32 = 2048;
 /// `XDP_PACKET_HEADROOM`.
 const HEADROOM: u32 = 256;
@@ -143,13 +143,18 @@ impl Xdp {
         if keys.len() > ADDRESSES as usize {
             return Err(io::Error::other("too many addresses"));
         }
-        for key in self.keys.difference(&keys) {
-            self.addresses.remove(key)?;
+        // Each change noted as made, so that a failure leaves `keys` as the map is.
+        let gone: Vec<_> = self.keys.difference(&keys).copied().collect();
+        for key in gone {
+            self.addresses.remove(&key)?;
+            self.keys.remove(&key);
         }
-        for key in keys.difference(&self.keys) {
-            self.addresses.insert(key, &1u8)?;
+        for key in keys {
+            if !self.keys.contains(&key) {
+                self.addresses.insert(&key, &1u8)?;
+                self.keys.insert(key);
+            }
         }
-        self.keys = keys;
         Ok(())
     }
 }
@@ -222,7 +227,7 @@ fn addresses(names: &[&str]) -> io::Result<Vec<IpAddr>> {
             match i32::from((*ifa.ifa_addr).sa_family) {
                 libc::AF_INET => {
                     let v4 = &*ifa.ifa_addr.cast::<libc::sockaddr_in>();
-                    IpAddr::from(u32::from_be(v4.sin_addr.s_addr).to_be_bytes())
+                    IpAddr::from(v4.sin_addr.s_addr.to_ne_bytes())
                 }
                 libc::AF_INET6 => {
                     let v6 = &*ifa.ifa_addr.cast::<libc::sockaddr_in6>();
@@ -275,7 +280,7 @@ fn open(interface: &Interface, queue: u32) -> io::Result<(Rx, Tx)> {
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let umem = Map::anonymous(2 * RECEIVING as usize)?;
     let reg = libc::xdp_umem_reg {
-        addr: umem.ptr().addr() as u64,
+        addr: umem.ptr().expose_provenance() as u64,
         len: umem.len() as u64,
         chunk_size: FRAME,
         headroom: 0,
@@ -525,6 +530,7 @@ impl Tx {
             self.free.push(addr);
             return false;
         };
+        debug_assert!(len <= self.max);
         self.sending.push(xdp_desc {
             addr,
             len: len as u32,
