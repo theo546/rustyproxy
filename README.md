@@ -294,9 +294,10 @@ the three.
 TCP over the same link, edge on 4 vCPU: 790 Mbit/s up, 710-740 Mbit/s down.
 
 At 1000 players, rustyproxy takes half a core on the edge and 0.6 on the agent. With
-2000, a third of the datagrams are lost while it takes 0.4 and 0.6: what gives in
-is phantun, or the network between the VMs. With one vCPU, the edge shares it with
-phantun, which is not enough for 1000 players.
+2000, a third of the datagrams are lost: about a fifth never reach the edge's VM,
+and the agent's thread, which sends and receives each datagram on its player's own
+socket, reaches its limit. With one vCPU, the edge shares it with phantun, which is
+not enough for 1000 players.
 
 With `udp_threads: 4` on the edge, 1000 players lose 0.05-0.2 % with a p50 of 31-32
 ms on 4 vCPU, 0.7 % and 39-41 ms on 2: each lane only packs its own clients'
