@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -18,6 +19,10 @@ pub enum Config {
 pub struct Edge {
     /// Agents by name, reached through the private link.
     pub agents: HashMap<String, SocketAddr>,
+    /// UDP lanes. Each packs the datagrams of its own clients together, so that one
+    /// sends the fewest packets: the default, as tunnels pay per packet.
+    #[serde(default = "default_lanes")]
+    pub udp_threads: NonZeroUsize,
     pub services: Vec<EdgeService>,
 }
 
@@ -79,6 +84,8 @@ pub struct Agent {
     /// Beyond this many UDP flows, the least active half is closed.
     #[serde(default = "default_udp_max_flows")]
     pub udp_max_flows: usize,
+    /// UDP workers, one per CPU by default.
+    pub udp_threads: Option<NonZeroUsize>,
     pub services: Vec<AgentService>,
 }
 
@@ -123,6 +130,10 @@ const fn default_udp_timeout() -> u64 {
 
 const fn default_udp_max_flows() -> usize {
     16384
+}
+
+const fn default_lanes() -> NonZeroUsize {
+    NonZeroUsize::MIN
 }
 
 pub fn load(path: &Path) -> Result<Config, String> {
@@ -308,6 +319,7 @@ mod tests {
 {"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"tcp","listen":["[::]:1"],"listn":[]}]} => unknown field
 {"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"[::1]:1"}]},{"id":"g","protocol":"udp","upstreams":[{"address":"name.example:1"}]},{"id":"mc","protocol":"minecraft","hosts":{"*":[{"address":"10.0.0.9:1"}]}}]} =>
 {"role":"agent","tunnel":"10.0.0.1:1","services":[]} => no services
+{"role":"agent","tunnel":"10.0.0.1:1","udp_threads":0,"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1"}]}]} => nonzero
 {"role":"agent","tunnel":"10.0.0.1:1","udp_timeout_secs":0,"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1"}]}]} => must be positive
 {"role":"agent","tunnel":"10.0.0.1:1","udp_max_flows":0,"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1"}]}]} => must be positive
 {"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"10.0.0.9:1"}]},{"id":"g","protocol":"minecraft","hosts":{"x":[{"address":"10.0.0.9:1"}]}}]} => duplicate minecraft service

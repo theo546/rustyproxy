@@ -1,6 +1,7 @@
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
+use std::ptr;
 use std::time::Duration;
 
 use libc::c_int;
@@ -13,16 +14,18 @@ pub const PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
 const TUNNEL_BUFFER: usize = 8 << 20;
 const FLOW_BUFFER: usize = 1 << 20;
 const BACKLOG: c_int = 4096;
+/// From asm-generic/socket.h, which x86_64 and aarch64 use; missing from libc.
+const SO_ATTACH_REUSEPORT_CBPF: c_int = 51;
 
-fn set_opt(fd: RawFd, level: c_int, name: c_int, value: c_int) -> io::Result<()> {
+fn set_opt<T>(fd: RawFd, level: c_int, name: c_int, value: &T) -> io::Result<()> {
     // SAFETY: `value` outlives the call and the length matches its type.
     let ret = unsafe {
         libc::setsockopt(
             fd,
             level,
             name,
-            (&raw const value).cast(),
-            size_of::<c_int>() as _,
+            ptr::from_ref(value).cast(),
+            size_of::<T>() as _,
         )
     };
     if ret == 0 {
@@ -58,7 +61,7 @@ pub fn tcp_listener(addr: SocketAddr, fastopen: bool) -> io::Result<TcpListener>
                 socket.as_raw_fd(),
                 libc::IPPROTO_TCP,
                 libc::TCP_FASTOPEN,
-                BACKLOG,
+                &BACKLOG,
             )?;
         }
         socket.bind(&addr.into())?;
@@ -81,22 +84,32 @@ pub async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
     }
 }
 
+/// Lets the kernel hand over runs of one flow's datagrams as one message (UDP GRO),
+/// which [`crate::udp::RecvBatch`] splits again. Kernels without it just do not.
+fn coalesce(socket: &Socket) {
+    let _ = set_opt(socket.as_raw_fd(), libc::SOL_UDP, libc::UDP_GRO, &1);
+}
+
 /// `SO_*BUFFORCE` bypasses `net.core.[rw]mem_max` when running with `CAP_NET_ADMIN`.
 fn grow_buffers(socket: &Socket, size: usize) -> io::Result<()> {
     let fd = socket.as_raw_fd();
-    if set_opt(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, size as c_int).is_err() {
+    if set_opt(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &(size as c_int)).is_err() {
         socket.set_recv_buffer_size(size)?;
     }
-    if set_opt(fd, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, size as c_int).is_err() {
+    if set_opt(fd, libc::SOL_SOCKET, libc::SO_SNDBUFFORCE, &(size as c_int)).is_err() {
         socket.set_send_buffer_size(size)?;
     }
     Ok(())
 }
 
-pub fn udp_bind(addr: SocketAddr, pktinfo: bool) -> io::Result<UdpSocket> {
+/// `count` sockets bound together to `addr` with `SO_REUSEPORT`, one per UDP thread:
+/// the kernel spreads datagrams over them by source address.
+pub fn udp_group(addr: SocketAddr, count: usize, pktinfo: bool) -> io::Result<Vec<UdpSocket>> {
     let bind = || {
         let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
         grow_buffers(&socket, TUNNEL_BUFFER)?;
+        coalesce(&socket);
+        socket.set_reuse_port(true)?;
         if pktinfo {
             // On dual-stack sockets IPV6_PKTINFO also reports IPv4 destinations, mapped.
             let (level, name) = if addr.is_ipv4() {
@@ -104,27 +117,88 @@ pub fn udp_bind(addr: SocketAddr, pktinfo: bool) -> io::Result<UdpSocket> {
             } else {
                 (libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO)
             };
-            set_opt(socket.as_raw_fd(), level, name, 1)?;
+            set_opt(socket.as_raw_fd(), level, name, &1)?;
         }
         socket.bind(&addr.into())?;
         Ok(socket.into())
     };
-    bind().map_err(|e| with_addr(&e, "bind udp", addr))
+    (0..count)
+        .map(|_| bind().map_err(|e: io::Error| with_addr(&e, "bind udp", addr)))
+        .collect()
 }
 
-/// The edge's socket to its agents: dual-stack unless the host has no IPv6.
-pub fn udp_tunnel() -> io::Result<UdpSocket> {
-    let socket = if let Ok(socket) = Socket::new(Domain::IPV6, Type::DGRAM, None) {
-        socket.set_only_v6(false)?;
-        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
-        socket
-    } else {
-        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
-        socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())?;
-        socket
+/// The agent's tunnel sockets: all datagrams from one source port go to the same
+/// one, `port % count`. Edge lanes have consecutive ports, so they spread evenly.
+pub fn udp_steered(addr: SocketAddr, count: usize) -> io::Result<Vec<UdpSocket>> {
+    let sockets = udp_group(addr, count, false)?;
+    // Classic BPF: load the UDP source port, after the IP header (an IPv4 one without
+    // options), and return it modulo the number of sockets.
+    let port = (libc::SKF_NET_OFF + if addr.is_ipv4() { 20 } else { 40 }) as u32;
+    let insn = |code: u32, k: u32| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf: 0,
+        k,
     };
-    grow_buffers(&socket, TUNNEL_BUFFER)?;
-    Ok(socket.into())
+    let filter = [
+        insn(libc::BPF_LD | libc::BPF_H | libc::BPF_ABS, port),
+        insn(libc::BPF_ALU | libc::BPF_MOD | libc::BPF_K, count as u32),
+        insn(libc::BPF_RET | libc::BPF_A, 0),
+    ];
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr().cast_mut(),
+    };
+    set_opt(
+        sockets[0].as_raw_fd(),
+        libc::SOL_SOCKET,
+        SO_ATTACH_REUSEPORT_CBPF,
+        &program,
+    )
+    .map_err(|e| with_addr(&e, "steer udp", addr))?;
+    Ok(sockets)
+}
+
+/// The edge's sockets to its agents, one per lane, on consecutive ports (see
+/// [`udp_steered`]); dual-stack unless the host has no IPv6.
+pub fn udp_tunnels(count: usize) -> io::Result<Vec<UdpSocket>> {
+    let (domain, ip): (_, IpAddr) = if Socket::new(Domain::IPV6, Type::DGRAM, None).is_ok() {
+        (Domain::IPV6, Ipv6Addr::UNSPECIFIED.into())
+    } else {
+        (Domain::IPV4, Ipv4Addr::UNSPECIFIED.into())
+    };
+    // Lane 0 takes a port from the kernel, the others the next ones: a block that
+    // runs into a taken port is tried again elsewhere.
+    'block: for _ in 0..16 {
+        let mut sockets = Vec::with_capacity(count);
+        let mut port = 0;
+        for _ in 0..count {
+            let socket = Socket::new(domain, Type::DGRAM, None)?;
+            if domain == Domain::IPV6 {
+                socket.set_only_v6(false)?;
+            }
+            match socket.bind(&SocketAddr::new(ip, port).into()) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse && port != 0 => continue 'block,
+                result => result?,
+            }
+            let bound = socket
+                .local_addr()?
+                .as_socket()
+                .map_or(0, |addr| addr.port());
+            let Some(next) = bound.checked_add(1) else {
+                continue 'block;
+            };
+            port = next;
+            grow_buffers(&socket, TUNNEL_BUFFER)?;
+            coalesce(&socket);
+            sockets.push(socket.into());
+        }
+        return Ok(sockets);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "no block of free ports for the tunnel",
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -172,6 +246,7 @@ pub async fn tcp_upstream(addr: SocketAddr, spoof: Option<Spoof>) -> io::Result<
 pub fn udp_upstream(addr: SocketAddr, spoof: Option<Spoof>) -> io::Result<UdpSocket> {
     let socket = upstream_socket(Type::DGRAM, addr, spoof)?;
     grow_buffers(&socket, FLOW_BUFFER)?;
+    coalesce(&socket);
     socket.connect(&addr.into())?;
     Ok(socket.into())
 }
@@ -184,8 +259,8 @@ pub async fn tcp_tunnel(agent: SocketAddr, first: &[u8]) -> io::Result<TcpStream
     let fd = socket.as_raw_fd();
     socket.set_tcp_nodelay(true)?;
     // Fast open is an optimization: hosts with net.ipv4.tcp_fastopen & 1 unset refuse it.
-    let _ = set_opt(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN_CONNECT, 1);
-    set_opt(fd, libc::IPPROTO_TCP, libc::TCP_SYNCNT, 2)?;
+    let _ = set_opt(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN_CONNECT, &1);
+    set_opt(fd, libc::IPPROTO_TCP, libc::TCP_SYNCNT, &2)?;
     let stream = TcpSocket::from_std_stream(socket.into())
         .connect(agent)
         .await?;

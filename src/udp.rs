@@ -4,6 +4,10 @@
 //! [`Packer`]: WireGuard and phantun pay per packet, not per byte. Packing only uses
 //! what one receive call returned, so it never delays anything.
 //!
+//! Large datagrams cost per packet too, in the kernel: runs of them to one destination
+//! are sent as one UDP GSO message, and the kernel hands over runs it received as one
+//! (UDP GRO), so that the stack is crossed once per run.
+//!
 //! Message headers point into buffers, which never move. Under Rust's aliasing
 //! rules, writing a buffer through a reference invalidates older pointers into it:
 //! receive buffers, which only the kernel writes, are pointed to once, from
@@ -15,21 +19,27 @@ use std::mem::{take, zeroed};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use libc::c_int;
 
 use crate::{net, proto};
 
-const BATCH: usize = 64;
+pub const BATCH: usize = 64;
 const SLOT: usize = 1 << 16;
 // SAFETY: CMSG_SPACE only does arithmetic.
-const CONTROL: usize = unsafe { libc::CMSG_SPACE(size_of::<libc::in6_pktinfo>() as _) } as usize;
+const CONTROL: usize = unsafe {
+    libc::CMSG_SPACE(size_of::<libc::in6_pktinfo>() as _)
+        + libc::CMSG_SPACE(size_of::<c_int>() as _)
+} as usize;
 const SEND_CAPACITY: usize = 1024;
+/// What the kernel takes in one UDP GSO message: segments, and bytes in all.
+const GSO_SEGMENTS: usize = 64;
+const GSO_BYTES: usize = 65_507;
 const EVENTS: usize = 64;
 const DRAIN_ROUNDS: usize = 4;
 
-/// Room for one `IP_PKTINFO` or `IPV6_PKTINFO` control message.
+/// Room for an `IP_PKTINFO` or `IPV6_PKTINFO` control message, and a GRO or GSO one.
 #[repr(C, align(8))]
 struct Control([u8; CONTROL]);
 
@@ -73,12 +83,12 @@ impl Epoll {
     }
 
     /// Calls `ready` with the token of every ready descriptor: waits for the first
-    /// ones, then only picks up what became ready meanwhile, for a few rounds. Under
-    /// load this lets more datagrams share one packing pass, without ever waiting for
-    /// them.
-    pub fn drain(&self, mut ready: impl FnMut(u64)) -> io::Result<()> {
+    /// ones, up to `timeout` if any, then only picks up what became ready meanwhile,
+    /// for a few rounds. Under load this lets more datagrams share one packing pass,
+    /// without ever waiting for them.
+    pub fn drain(&self, timeout: Option<Duration>, mut ready: impl FnMut(u64)) -> io::Result<()> {
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; EVENTS];
-        let mut timeout = -1;
+        let mut timeout = timeout.map_or(-1, |timeout| timeout.as_millis() as c_int);
         for _ in 0..DRAIN_ROUNDS {
             // SAFETY: `events` has room for the advertised number of entries.
             let n = unsafe {
@@ -145,25 +155,19 @@ impl RecvBatch {
         batch
     }
 
-    /// Receives up to [`BATCH`] datagrams. With `wait`, blocks until the first one
-    /// arrives (or the socket's receive timeout expires).
-    pub fn recv(&mut self, fd: RawFd, wait: bool) -> io::Result<usize> {
+    /// Receives up to [`BATCH`] datagrams, without waiting.
+    pub fn recv(&mut self, fd: RawFd) -> io::Result<usize> {
         for msg in &mut self.msgs[..self.filled] {
             msg.msg_hdr.msg_namelen = size_of::<libc::sockaddr_in6>() as _;
             msg.msg_hdr.msg_controllen = CONTROL as _;
         }
-        let flags = if wait {
-            libc::MSG_WAITFORONE
-        } else {
-            libc::MSG_DONTWAIT
-        };
         // SAFETY: every header points at live buffers of the advertised sizes.
         let n = unsafe {
             libc::recvmmsg(
                 fd,
                 self.msgs.as_mut_ptr(),
                 BATCH as _,
-                flags as _,
+                libc::MSG_DONTWAIT as _,
                 ptr::null_mut(),
             )
         };
@@ -171,8 +175,21 @@ impl RecvBatch {
         Ok(self.filled)
     }
 
-    pub fn datagram(&self, i: usize) -> &[u8] {
+    /// What message `i` holds: one datagram, or several coalesced by GRO.
+    pub fn data(&self, i: usize) -> &[u8] {
         &self.data[i * SLOT..i * SLOT + self.msgs[i].msg_len as usize]
+    }
+
+    /// The datagrams of message `i`: GRO coalesces datagrams of one size, the last
+    /// possibly shorter.
+    pub fn datagrams(&self, i: usize) -> impl Iterator<Item = &[u8]> {
+        let data = self.data(i);
+        let size = self
+            .control::<c_int>(i, libc::SOL_UDP, libc::UDP_GRO)
+            .map_or(data.len(), |size| size as usize)
+            .max(1);
+        (0..data.len().div_ceil(size).max(1))
+            .map(move |k| &data[k * size..((k + 1) * size).min(data.len())])
     }
 
     pub fn source(&self, i: usize) -> Option<SocketAddr> {
@@ -182,26 +199,27 @@ impl RecvBatch {
     /// Destination address of a received datagram, from `IP_PKTINFO` or
     /// `IPV6_PKTINFO`, whichever the socket enabled.
     pub fn destination(&self, i: usize) -> Option<IpAddr> {
+        let v4 = self.control::<libc::in_pktinfo>(i, libc::IPPROTO_IP, libc::IP_PKTINFO);
+        let v6 = || self.control::<libc::in6_pktinfo>(i, libc::IPPROTO_IPV6, libc::IPV6_PKTINFO);
+        v4.map(|info| Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)).into())
+            .or_else(|| v6().map(|info| Ipv6Addr::from(info.ipi6_addr.s6_addr).into()))
+    }
+
+    /// The data of message `i`'s control message `level`/`ty`, if it came with one.
+    fn control<T>(&self, i: usize, level: c_int, ty: c_int) -> Option<T> {
         let hdr = &self.msgs[i].msg_hdr;
-        // SAFETY: the kernel filled `msg_control` up to `msg_controllen` for this message.
+        // SAFETY: the kernel filled `msg_control` up to `msg_controllen` for this
+        // message, and the messages it writes there carry a `T`.
         unsafe {
-            let cmsg = libc::CMSG_FIRSTHDR(hdr);
-            if cmsg.is_null() {
-                return None;
-            }
-            let data = libc::CMSG_DATA(cmsg);
-            match ((*cmsg).cmsg_level, (*cmsg).cmsg_type) {
-                (libc::IPPROTO_IP, libc::IP_PKTINFO) => {
-                    let info = ptr::read_unaligned(data.cast::<libc::in_pktinfo>());
-                    Some(Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)).into())
+            let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
+            while !cmsg.is_null() {
+                if ((*cmsg).cmsg_level, (*cmsg).cmsg_type) == (level, ty) {
+                    return Some(ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast()));
                 }
-                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) => {
-                    let info = ptr::read_unaligned(data.cast::<libc::in6_pktinfo>());
-                    Some(Ipv6Addr::from(info.ipi6_addr.s6_addr).into())
-                }
-                _ => None,
+                cmsg = libc::CMSG_NXTHDR(hdr, cmsg);
             }
         }
+        None
     }
 }
 
@@ -221,6 +239,9 @@ pub struct SendBuf {
     iovs: Vec<[libc::iovec; 2]>,
     names: Vec<libc::sockaddr_in6>,
     controls: Vec<Control>,
+    /// Destination and source address, which datagrams sharing a GSO message share.
+    dests: Vec<Option<(SocketAddr, Option<IpAddr>)>>,
+    gso: Gso,
 }
 
 impl SendBuf {
@@ -231,6 +252,8 @@ impl SendBuf {
             iovs: zeroed_vec(SEND_CAPACITY),
             names: zeroed_vec(SEND_CAPACITY),
             controls: zeroed_vec(SEND_CAPACITY),
+            dests: vec![None; SEND_CAPACITY],
+            gso: Gso::new(SEND_CAPACITY),
         }
     }
 
@@ -259,6 +282,7 @@ impl<'a> SendBatch<'a> {
             iov_base: payload.as_ptr().cast_mut().cast(),
             iov_len: payload.len(),
         };
+        buf.dests[i] = to.as_ref().map(|dest| (dest.addr, dest.source));
         let hdr = &mut buf.msgs[i].msg_hdr;
         (hdr.msg_namelen, hdr.msg_controllen) = match to {
             Some(dest) => (
@@ -297,9 +321,11 @@ impl<'a> SendBatch<'a> {
             }
             hdr.msg_iovlen = 2;
         }
+        let len = |i: usize| prefix.len() + buf.iovs[i][1].iov_len;
+        let same = |a: usize, b: usize| buf.dests[a] == buf.dests[b];
         // SAFETY: payloads are borrowed for `'a` and `prefix` for the call; everything
         // else lives in `buf`.
-        unsafe { send_all(fd, &mut buf.msgs[..count]) }
+        unsafe { buf.gso.send(fd, &mut buf.msgs[..count], len, same) }
     }
 }
 
@@ -317,6 +343,9 @@ pub struct Packer {
     msgs: Vec<libc::mmsghdr>,
     iovs: Vec<libc::iovec>,
     names: Vec<libc::sockaddr_in6>,
+    /// Destination and payload limit of each datagram.
+    dests: Vec<(SocketAddr, usize)>,
+    gso: Gso,
 }
 
 impl Packer {
@@ -332,6 +361,8 @@ impl Packer {
             msgs: zeroed_vec(BATCH),
             iovs: zeroed_vec(BATCH),
             names: zeroed_vec(BATCH),
+            dests: vec![(SocketAddr::from(([0, 0, 0, 0], 0)), 0); BATCH],
+            gso: Gso::new(BATCH),
         }
     }
 
@@ -360,6 +391,7 @@ impl Packer {
                 self.iovs[i].iov_len = 0;
                 self.msgs[i].msg_hdr.msg_namelen =
                     write_sockaddr(&mut self.names[i], dest, self.v6);
+                self.dests[i] = (dest, limit);
                 self.open.retain(|(to, _)| *to != dest);
                 self.open.push((dest, i));
                 i
@@ -390,8 +422,14 @@ impl Packer {
             }
             hdr.msg_iovlen = 1;
         }
+        let len = |i: usize| self.iovs[i].iov_len;
+        // A datagram over the path MTU, a single record, travels alone, fragmented.
+        let same = |a: usize, b: usize| {
+            let (dest, limit) = self.dests[a];
+            dest == self.dests[b].0 && len(a) <= limit
+        };
         // SAFETY: messages `0..count` point into buffers owned by `self`.
-        if let Some(e) = unsafe { send_all(fd, &mut self.msgs[..self.count]) } {
+        if let Some(e) = unsafe { self.gso.send(fd, &mut self.msgs[..self.count], len, same) } {
             debug!("tunnel send: {e}");
         }
         self.count = 0;
@@ -403,11 +441,120 @@ impl Packer {
     }
 }
 
+/// Merges datagrams into UDP GSO messages: a run to one destination, of one size but
+/// for a shorter last one, goes through the stack once and is cut by the kernel or
+/// the NIC.
+struct Gso {
+    msgs: Vec<libc::mmsghdr>,
+    controls: Vec<Control>,
+    /// First datagram, and how many, of each message.
+    runs: Vec<(usize, usize)>,
+    /// Off for good once refused with `EIO`, as devices without checksum offload do.
+    enabled: bool,
+}
+
+impl Gso {
+    fn new(capacity: usize) -> Self {
+        Self {
+            msgs: zeroed_vec(capacity),
+            controls: zeroed_vec(capacity),
+            runs: Vec::with_capacity(capacity),
+            enabled: true,
+        }
+    }
+
+    /// Sends `datagrams`, complete messages whose iovecs follow one another in memory.
+    /// `len` gives their size, and `same` whether two may share a message. A message
+    /// the kernel refuses goes again as separate datagrams. Returns the last error.
+    ///
+    /// # Safety
+    /// The datagrams' buffers must stay valid for the call.
+    unsafe fn send(
+        &mut self,
+        fd: RawFd,
+        datagrams: &mut [libc::mmsghdr],
+        len: impl Fn(usize) -> usize,
+        same: impl Fn(usize, usize) -> bool,
+    ) -> Option<io::Error> {
+        self.runs.clear();
+        let mut first = 0;
+        while first < datagrams.len() {
+            let size = len(first);
+            let mut end = first + 1;
+            while self.enabled
+                && size > 0
+                && end < datagrams.len()
+                && end - first < GSO_SEGMENTS
+                && (end - first + 1) * size <= GSO_BYTES
+                && same(first, end)
+                && len(end) <= size
+            {
+                end += 1;
+                if len(end - 1) < size {
+                    break;
+                }
+            }
+            self.runs.push((first, end - first));
+            first = end;
+        }
+        let controls = self.controls.as_mut_ptr();
+        for (k, &(first, count)) in self.runs.iter().enumerate() {
+            let mut msg = datagrams[first];
+            if count > 1 {
+                let hdr = &mut msg.msg_hdr;
+                // Their types vary between glibc and musl.
+                let (iovlen, used): (usize, usize) = (hdr.msg_iovlen as _, hdr.msg_controllen as _);
+                hdr.msg_iovlen = (iovlen * count) as _;
+                // SAFETY: `k` is within `controls`, where the datagram's own control
+                // message leaves room for one more.
+                unsafe {
+                    let control = controls.add(k).cast::<u8>();
+                    if used > 0 {
+                        ptr::copy_nonoverlapping(hdr.msg_control.cast::<u8>(), control, used);
+                    }
+                    let size = len(first) as u16;
+                    let added = put_cmsg(
+                        control.add(used).cast(),
+                        libc::SOL_UDP,
+                        libc::UDP_SEGMENT,
+                        size,
+                    );
+                    hdr.msg_control = control.cast();
+                    hdr.msg_controllen = (used + added) as _;
+                }
+            }
+            self.msgs[k] = msg;
+        }
+        let (runs, enabled, mut last) = (&self.runs, &mut self.enabled, None);
+        // SAFETY: the messages point into the datagrams' buffers and `controls`.
+        unsafe {
+            send_all(fd, &mut self.msgs[..runs.len()], |k, error| {
+                let (first, count) = runs[k];
+                if count == 1 {
+                    last = Some(error);
+                    return;
+                }
+                *enabled &= error.raw_os_error() != Some(libc::EIO);
+                send_all(fd, &mut datagrams[first..first + count], |_, error| {
+                    last = Some(error);
+                });
+            });
+        }
+        last
+    }
+}
+
+/// Sends `msgs` and reports each one the kernel refuses; once the socket buffer is
+/// full, the rest are dropped.
+///
 /// # Safety
 /// Every message must point at buffers that stay valid for the duration of the call.
-unsafe fn send_all(fd: RawFd, msgs: &mut [libc::mmsghdr]) -> Option<io::Error> {
+unsafe fn send_all(
+    fd: RawFd,
+    msgs: &mut [libc::mmsghdr],
+    mut failed: impl FnMut(usize, io::Error),
+) {
     let mut sent = 0;
-    let mut failed = None;
     while sent < msgs.len() {
         let rest = &mut msgs[sent..];
         // The system call itself: on 64-bit targets, musl's `sendmmsg` makes one
@@ -431,10 +578,9 @@ unsafe fn send_all(fd: RawFd, msgs: &mut [libc::mmsghdr]) -> Option<io::Error> {
         if error.kind() == io::ErrorKind::WouldBlock {
             break;
         }
+        failed(sent, error);
         sent += 1;
-        failed = Some(error);
     }
-    failed
 }
 
 fn read_sockaddr(name: &libc::sockaddr_in6) -> Option<SocketAddr> {
@@ -534,9 +680,10 @@ mod tests {
         let mut batch = RecvBatch::new();
         for ip in ["127.0.0.1:0", "[::1]:0"] {
             // Hosts without IPv6 skip it.
-            let Ok(socket) = net::udp_bind(ip.parse().unwrap(), true) else {
+            let Ok(mut sockets) = net::udp_group(ip.parse().unwrap(), 1, true) else {
                 continue;
             };
+            let socket = sockets.remove(0);
             let to = socket.local_addr().unwrap();
             let client = UdpSocket::bind(ip).unwrap();
             for _ in 0..2 {
@@ -544,14 +691,91 @@ mod tests {
                 for datagram in &datagrams {
                     client.send_to(datagram, to).unwrap();
                 }
-                assert_eq!(batch.recv(socket.as_raw_fd(), false).unwrap(), 3);
+                assert_eq!(batch.recv(socket.as_raw_fd()).unwrap(), 3);
                 for (i, datagram) in datagrams.iter().enumerate() {
-                    assert_eq!(batch.datagram(i), datagram);
+                    assert_eq!(batch.data(i), datagram);
                     assert_eq!(batch.source(i), client.local_addr().ok());
                     assert_eq!(batch.destination(i), Some(to.ip()));
                 }
             }
         }
+    }
+
+    /// Runs of one size to one destination leave as GSO messages: a socket without GRO
+    /// gets them one by one, a socket with it as fewer messages, split again here.
+    #[test]
+    fn sends_and_receives_runs_whole() {
+        let tunnel = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let plain = UdpSocket::bind("127.0.0.1:0").unwrap();
+        plain.set_nonblocking(true).unwrap();
+        let mut buf = vec![0; SLOT];
+        // Read after each run: 50 datagrams fit in a default socket buffer.
+        let mut received = || -> Vec<_> {
+            std::iter::from_fn(|| plain.recv(&mut buf).ok().map(|n| buf[..n].to_vec())).collect()
+        };
+        let mut sockets = net::udp_group("127.0.0.1:0".parse().unwrap(), 1, false).unwrap();
+        let coalescing = sockets.remove(0);
+        let client = "203.0.113.9:1".parse().unwrap();
+        let header = Header::new(1, 2, client, "198.51.100.1:2".parse().unwrap());
+        let mut prefix = [0; proto::MAX_LEN];
+        let prefix = &mut prefix[..header.len()];
+        header.write(prefix);
+        let payloads: Vec<_> = (0..50u8).map(|i| vec![i; 1000]).collect();
+
+        let mut packer = Packer::new(false);
+        for receiver in [&plain, &coalescing] {
+            let dest = receiver.local_addr().unwrap();
+            // As behind a 1500-byte MTU: one record per datagram.
+            packer.limits.insert(dest, 1472);
+            for payload in &payloads {
+                packer.push(tunnel.as_raw_fd(), dest, prefix, payload);
+            }
+            packer.flush(tunnel.as_raw_fd());
+        }
+        let datagrams = received();
+        assert_eq!(datagrams.len(), payloads.len());
+        for (datagram, payload) in datagrams.iter().zip(&payloads) {
+            assert_eq!(
+                proto::records(datagram).collect::<Vec<_>>(),
+                [(header, &payload[..])]
+            );
+        }
+
+        let mut sends = SendBuf::new();
+        let mut out = sends.batch();
+        for payload in &payloads {
+            let addr = plain.local_addr().unwrap();
+            out.push(
+                payload,
+                Some(Dest {
+                    addr,
+                    source: None,
+                    v6: false,
+                }),
+            );
+        }
+        assert!(out.flush(tunnel.as_raw_fd(), &[]).is_none());
+        assert_eq!(received(), payloads);
+        tunnel.connect(plain.local_addr().unwrap()).unwrap();
+        for payload in &payloads {
+            out.push(payload, None);
+        }
+        assert!(out.flush(tunnel.as_raw_fd(), &[7; 4]).is_none());
+        let prefixed: Vec<_> = payloads.iter().map(|p| [&[7; 4][..], p].concat()).collect();
+        assert_eq!(received(), prefixed);
+
+        let mut batch = RecvBatch::new();
+        let messages = batch.recv(coalescing.as_raw_fd()).unwrap();
+        let records: Vec<_> = (0..messages)
+            .flat_map(|i| batch.datagrams(i))
+            .flat_map(proto::records)
+            .map(|(_, payload)| payload.to_vec())
+            .collect();
+        assert!(
+            messages < records.len(),
+            "{messages} messages: not coalesced"
+        );
+        assert_eq!(records, payloads);
     }
 
     /// Small records to one agent, large ones to another: each gets its own

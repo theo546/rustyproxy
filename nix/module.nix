@@ -105,7 +105,8 @@ in
       description = ''
         Configuration of this node, written to /etc/rustyproxy.json. See the README
         for the format of edge and agent configurations. Changes are reloaded in
-        place, except a new tunnel address on an agent, which restarts it.
+        place, except a new tunnel address on an agent or new `udp_threads`, which
+        restart it.
       '';
       example = lib.literalExpression ''
         {
@@ -247,7 +248,9 @@ in
       # Keeps retrying while the private link comes up at boot.
       startLimitIntervalSec = 0;
       reloadTriggers = [ configFile ];
-      restartTriggers = lib.optional isAgent cfg.settings.tunnel;
+      restartTriggers = lib.optional isAgent cfg.settings.tunnel ++ [
+        (cfg.settings.udp_threads or null)
+      ];
       serviceConfig = {
         ExecStart = "${lib.getExe cfg.package} /etc/rustyproxy.json";
         ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";

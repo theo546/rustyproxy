@@ -28,7 +28,7 @@ pub fn service_key(id: &str) -> u32 {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(test, derive(Debug))]
 pub struct Header {
     /// Index of the edge UDP socket that received the datagram, opaque to the agent.

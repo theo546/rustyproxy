@@ -53,6 +53,14 @@ impl Drop for Proxy {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.config);
+        // Released, a panic aborts the proxy; here it only ends its thread, and the
+        // others could carry the test.
+        if !thread::panicking() {
+            assert!(
+                !self.log.try_iter().any(|line| line.contains("panicked")),
+                "the proxy panicked"
+            );
+        }
     }
 }
 
@@ -139,8 +147,12 @@ fn setup_with(ip: &str, edge_services: &str, agent: &str) -> Setup {
 }
 
 /// An edge with a single agent.
+/// Three lanes, which spread clients and the agent's workers; the tests that build
+/// their own edge have the default one.
 fn edge_config(tunnel: SocketAddr, services: &str) -> String {
-    format!(r#"{{"role":"edge","agents":{{"a":"{tunnel}"}},"services":{services}}}"#)
+    format!(
+        r#"{{"role":"edge","agents":{{"a":"{tunnel}"}},"udp_threads":3,"services":{services}}}"#
+    )
 }
 
 fn agent_config(tunnel: SocketAddr, settings: &str) -> String {
@@ -437,6 +449,37 @@ fn udp_round_trip() {
 }
 
 #[test]
+fn udp_keeps_the_order_of_each_flow() {
+    // Interleaved, the clients' datagrams share tunnel datagrams, which the agent
+    // regroups by flow. Few enough for the echo's buffer.
+    let backend = udp_echo("127.0.0.1");
+    let listen = free_port("127.0.0.1");
+    let edge = format!(r#"[{{"id":"game","protocol":"udp","listen":["{listen}"]}}]"#);
+    let agent =
+        format!(r#"[{{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#);
+    let _setup = setup("127.0.0.1", &edge, &agent);
+    let clients = [(); 4].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
+    let sent: Vec<_> = (0..40u8).map(|seq| vec![seq]).collect();
+    for datagram in &sent {
+        for client in &clients {
+            client.send_to(datagram, listen).unwrap();
+        }
+    }
+    for client in &clients {
+        client.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut buf = [0; 2];
+        let received: Vec<_> = sent
+            .iter()
+            .map(|_| {
+                let n = client.recv(&mut buf).unwrap();
+                buf[..n].to_vec()
+            })
+            .collect();
+        assert_eq!(received, sent);
+    }
+}
+
+#[test]
 fn udp_fails_over_to_next_priority() {
     let (high, low) = (udp_echo("127.0.0.1"), udp_port_echo());
     let dead = free_port("127.0.0.1");
@@ -591,7 +634,7 @@ fn udp_evicts_quiet_flows_when_full() {
     let listen = free_port("127.0.0.1");
     let edge = format!(r#"[{{"id":"game","protocol":"udp","listen":["{listen}"]}}]"#);
     let agent = format!(
-        r#""udp_max_flows":2,"services":[
+        r#""udp_max_flows":2,"udp_threads":1,"services":[
             {{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#
     );
     let _setup = setup_with("127.0.0.1", &edge, &agent);
@@ -604,6 +647,52 @@ fn udp_evicts_quiet_flows_when_full() {
     udp_exchange(&new, listen, b"n");
     assert_eq!(udp_exchange(&active, listen, b"a"), active_port);
     assert_ne!(udp_exchange(&quiet, listen, b"q"), quiet_port);
+}
+
+#[test]
+fn udp_flow_limit_counts_all_threads() {
+    // One edge lane: the agent steers all its flows to the same of its four threads.
+    let backend = udp_port_echo();
+    let (listen, tunnel) = (free_port("127.0.0.1"), free_port("127.0.0.1"));
+    let agent = format!(
+        r#""udp_max_flows":3,"udp_threads":4,"services":[
+            {{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#
+    );
+    let _agent = spawn(&agent_config(tunnel, &agent), "tunnel listening");
+    let edge = format!(
+        r#"{{"role":"edge","agents":{{"a":"{tunnel}"}},"services":[
+            {{"id":"game","protocol":"udp","listen":["{listen}"]}}]}}"#
+    );
+    let _edge = spawn(&edge, "listening on");
+    let clients = [(); 3].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
+    let ports: Vec<_> = clients
+        .iter()
+        .map(|client| udp_exchange(client, listen, b"x"))
+        .collect();
+    for (client, port) in clients.iter().zip(&ports) {
+        assert_eq!(
+            &udp_exchange(client, listen, b"x"),
+            port,
+            "a flow was evicted"
+        );
+    }
+}
+
+#[test]
+fn udp_flow_limit_reached_by_other_threads() {
+    // Each of the three edge lanes has its own agent thread: with a single flow
+    // allowed, most clients reach a thread that has none to evict.
+    let backend = udp_port_echo();
+    let listen = free_port("127.0.0.1");
+    let edge = format!(r#"[{{"id":"game","protocol":"udp","listen":["{listen}"]}}]"#);
+    let agent = format!(
+        r#""udp_max_flows":1,"udp_threads":3,"services":[
+            {{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#
+    );
+    let _setup = setup_with("127.0.0.1", &edge, &agent);
+    for _ in 0..16 {
+        udp_exchange(&UdpSocket::bind("127.0.0.1:0").unwrap(), listen, b"x");
+    }
 }
 
 /// Reads everything a Minecraft client gets back after sending `sent`.

@@ -103,7 +103,7 @@ fn snapshot<T>(current: &Mutex<Arc<T>>) -> Arc<T> {
         .clone()
 }
 
-/// UDP forwarding runs on plain threads, one per direction; a failure there is fatal.
+/// UDP forwarding runs on plain threads; a failure there is fatal.
 fn spawn_thread(
     name: &str,
     run: impl FnOnce() -> io::Result<()> + Send + 'static,

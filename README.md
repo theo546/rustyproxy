@@ -33,12 +33,17 @@ carrying the service, the client address and the address the client reached:
   no round trip.
 - **UDP**: the edge keeps no state. Datagrams travel as records (header, length,
   payload) and replies come back with the same header, telling the edge where to
-  send them. One socket talks to every agent and only accepts datagrams from their
-  exact addresses. Records received together are packed into datagrams up to the
-  path MTU, because WireGuard and phantun pay per packet; nothing is ever delayed
-  to fill a datagram. Each direction runs on its own thread with batched
-  `recvmmsg`/`sendmmsg`. The agent opens one upstream socket per client flow and
-  closes it after `udp_timeout_secs` of silence.
+  send them. The edge only accepts these from the agents' exact addresses. Records
+  received together are packed into datagrams up to the path MTU, because WireGuard
+  and phantun pay per packet; nothing is ever delayed to fill a datagram. The agent
+  opens one upstream socket per client flow and closes it after `udp_timeout_secs`
+  of silence.
+- **UDP threads**: the edge runs `udp_threads` lanes; the kernel spreads clients over
+  them, and each has its own tunnel socket. The agent hands each lane to one of its
+  threads, one per CPU, which owns those flows both ways. All of them batch with
+  `recvmmsg`/`sendmmsg`, send runs of datagrams of one size to one destination as a
+  single UDP GSO message, and get runs the kernel coalesced (GRO): the network stack
+  is crossed once per run rather than once per datagram.
 
 An agent trusts whatever reaches its tunnel address: anyone able to send it traffic
 can reach its upstreams, with any client address. Bind it to the WireGuard address
@@ -86,6 +91,7 @@ address needs a restart.
 | `services[].listen` | Addresses (IP and port) to listen on. `[::]` also accepts IPv4 unless `net.ipv6.bindv6only` is set. |
 | `services[].agent` | Agent to forward to. Can be left out when there is only one. |
 | `services[].hosts` | For `minecraft`: agents by hostname, case-insensitive. Other hostnames go to `agent`. |
+| `udp_threads` | UDP lanes, 1 by default. A lane packs the datagrams of its own clients together: one sends the fewest packets, which WireGuard and phantun are charged for. More lanes raise the UDP ceiling over links that are not, see [Performance](#performance). Changes on restart. |
 
 A `minecraft` service on the edge reads the handshake to pick the agent, which then
 routes the hostname to an upstream.
@@ -131,7 +137,8 @@ on hosts with several addresses.
 | `tunnel` | Address (IP and port) to listen on for the edge, TCP and UDP. |
 | `mark` | Firewall mark of transparent sockets, which routes their replies back: see [Transparent upstreams](#transparent-upstreams). |
 | `udp_timeout_secs` | Idle time after which a UDP flow is closed. Default 60. |
-| `udp_max_flows` | Open UDP flows at most, all services together, default 16384. Beyond, the half quiet the longest is closed, which spares players: they send all the time. |
+| `udp_max_flows` | Open UDP flows at most, all services and threads together, default 16384. Beyond, the thread that needs room closes the half of its flows quiet the longest, which spares players: they send all the time. |
+| `udp_threads` | UDP threads, one per CPU by default. Each edge lane keeps one busy. Changes on restart. |
 | `services[].protocol` | `tcp`, `udp` or `minecraft`. |
 | `services[].upstreams` | For `tcp` and `udp`. |
 | `services[].hosts` | For `minecraft`: upstreams by hostname, case-insensitive. `"*"` catches every other hostname, including players connecting by IP address. |
