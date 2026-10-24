@@ -855,6 +855,13 @@ impl Parcel {
             .push((edge, header.len(), start..self.data.len()));
     }
 
+    /// What its records take: empty datagrams are records too.
+    fn bytes(&self) -> usize {
+        self.data.len()
+            + self.requests.len() * size_of::<(FlowKey, u64, Range<usize>)>()
+            + self.replies.len() * size_of::<(SocketAddr, usize, Range<usize>)>()
+    }
+
     /// Empty datagrams carry no data, but are records all the same.
     fn is_empty(&self) -> bool {
         self.flows.is_empty()
@@ -875,6 +882,12 @@ impl Parcel {
 /// Once a mailbox holds this much, its receiver is that far behind: records are
 /// dropped, as a full socket buffer drops datagrams.
 const MAILBOX_BYTES: usize = 4 << 20;
+/// What a worker gathers for another at most before handing it over: the replies of
+/// a flow read until none are left could otherwise pile up without end.
+const PARCEL_BYTES: usize = 64 << 10;
+/// Emptied parcels a mailbox keeps for senders to fill again. Each may have grown to
+/// a parcel's worth: the others are freed.
+const SPARE_PARCELS: usize = 16;
 
 /// Where workers leave parcels for one of them, woken up through an eventfd.
 struct Mailbox {
@@ -928,7 +941,7 @@ impl Mailbox {
             }
         }
         sent.from = from;
-        queue.bytes += sent.data.len();
+        queue.bytes += sent.bytes();
         let wake = queue.parcels.is_empty();
         queue.parcels.push(sent);
         drop(queue);
@@ -942,6 +955,7 @@ impl Mailbox {
 
     /// Takes the parcels waiting into `inbox`, whose emptied ones go back to senders.
     fn collect(&self, inbox: &mut Vec<Parcel>) {
+        inbox.truncate(SPARE_PARCELS);
         let mut count = 0u64;
         // First: a sender finding no parcels after this wakes the receiver again.
         // SAFETY: reads 8 bytes into a live u64.
@@ -956,6 +970,16 @@ impl Mailbox {
         swap(parcels, inbox);
         *bytes = 0;
     }
+}
+
+/// Hands `parcel` over through `mailbox`. Records it had no room for are dropped: their
+/// flows are numbered again from the last record handed over.
+fn hand_over(mailbox: &Mailbox, from: usize, parcel: &mut Parcel, given: &mut Given) {
+    mailbox.post(from, parcel);
+    for (key, seq, _) in &parcel.requests {
+        given.dropped(key, *seq);
+    }
+    parcel.clear();
 }
 
 /// What a worker uses its upstream sockets with.
@@ -1088,7 +1112,11 @@ impl Worker {
             for (header, payload) in self.batch.datagrams(i).flat_map(proto::records) {
                 let key = (edge, header);
                 if let Some((owner, seq)) = self.given.next(&key) {
-                    self.outgoing[owner].request(key, seq, payload);
+                    let parcel = &mut self.outgoing[owner];
+                    parcel.request(key, seq, payload);
+                    if parcel.bytes() >= PARCEL_BYTES {
+                        hand_over(&self.mailboxes[owner], self.index, parcel, &mut self.given);
+                    }
                 } else {
                     let start = payload.as_ptr().addr() - buffer.as_ptr().addr();
                     self.records.push((key, 0, start..start + payload.len()));
@@ -1205,7 +1233,12 @@ impl Worker {
                 let tunnel = self.tunnel.as_raw_fd();
                 self.packer.push(tunnel, flow.key.0, echo, datagram);
             } else {
-                self.outgoing[flow.home].reply(flow.key.0, echo, datagram);
+                let parcel = &mut self.outgoing[flow.home];
+                parcel.reply(flow.key.0, echo, datagram);
+                if parcel.bytes() >= PARCEL_BYTES {
+                    let mailbox = &self.mailboxes[flow.home];
+                    hand_over(mailbox, self.index, parcel, &mut self.given);
+                }
             }
             flow.recent += 1;
             bytes += datagram.len() as u64;
@@ -1269,15 +1302,10 @@ impl Worker {
         for (home, key, seq) in self.flows.closed.drain(..) {
             self.outgoing[home].closed.push((key, seq));
         }
-        for (to, parcel) in self.outgoing.iter_mut().enumerate() {
-            if parcel.is_empty() {
-                continue;
+        for (mailbox, parcel) in self.mailboxes.iter().zip(&mut self.outgoing) {
+            if !parcel.is_empty() {
+                hand_over(mailbox, self.index, parcel, &mut self.given);
             }
-            self.mailboxes[to].post(self.index, parcel);
-            for (key, seq, _) in &parcel.requests {
-                self.given.dropped(key, *seq);
-            }
-            parcel.clear();
         }
     }
 }
@@ -1365,5 +1393,37 @@ mod tests {
         given.closed(key(1), 2, 3);
         assert_eq!(given.next(&key(1)), None);
         assert_eq!(given.next(&key(2)), Some((3, 2)));
+    }
+
+    /// Counting empty datagrams, which carry no data, a mailbox holds about its due:
+    /// records past it are numbered again, while notices still go. Emptied, it keeps
+    /// few parcels.
+    #[test]
+    fn mailboxes_stay_bounded() {
+        let record = size_of::<(FlowKey, u64, Range<usize>)>();
+        let payload = [0; 4096];
+        // Every other one empty.
+        let records = (MAILBOX_BYTES + 2 * PARCEL_BYTES) / (record + payload.len() / 2);
+        let mut given = Given(HashMap::from([(key(1), (1, records as u64))]));
+        let (mailbox, mut parcel, flow) = (Mailbox::new().unwrap(), Parcel::default(), key(1));
+        for seq in 1..=records {
+            parcel.request(flow, seq as u64, &payload[..seq % 2 * payload.len()]);
+            if parcel.bytes() >= PARCEL_BYTES {
+                hand_over(&mailbox, 0, &mut parcel, &mut given);
+            }
+        }
+        parcel.closed.push((key(2), 1));
+        hand_over(&mailbox, 0, &mut parcel, &mut given);
+        let mut inbox = Vec::new();
+        mailbox.collect(&mut inbox);
+        let taken: Vec<_> = inbox.iter().flat_map(|p| &p.requests).collect();
+        let bytes: usize = taken.iter().map(|(_, _, range)| record + range.len()).sum();
+        assert!(bytes <= MAILBOX_BYTES + PARCEL_BYTES);
+        assert!(taken.iter().map(|r| r.1).eq(1..=taken.len() as u64));
+        assert_eq!(given.next(&flow), Some((1, taken.len() as u64 + 1)));
+        assert_eq!(inbox.last().unwrap().closed, [(key(2), 1)]);
+        assert!(inbox.len() > SPARE_PARCELS);
+        mailbox.collect(&mut inbox);
+        assert_eq!(mailbox.queue.lock().unwrap().spare.len(), SPARE_PARCELS);
     }
 }

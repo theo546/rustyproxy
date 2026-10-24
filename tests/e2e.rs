@@ -799,6 +799,58 @@ fn udp_hands_flows_over_when_busy() {
 }
 
 #[test]
+fn udp_replies_handed_over_stay_bounded() {
+    // An upstream answers the flows that the agent's busy thread gave away faster
+    // than their new thread reads them: the replies go home in parcels of bounded
+    // size, dropped once home is that far behind, and memory stays bounded.
+    let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (listen, tunnel) = (free_port("127.0.0.1"), free_port("127.0.0.1"));
+    let agent = format!(
+        r#""udp_threads":4,"services":[
+            {{"id":"game","protocol":"udp","upstreams":[{{"address":"{}"}}]}}]"#,
+        backend.local_addr().unwrap()
+    );
+    let agent = on_one_cpu(|| spawn(&agent_config(tunnel, &agent), "tunnel listening"));
+    let _edge = spawn(&one_lane_edge(tunnel, listen), "listening on");
+    let stop = Arc::new(AtomicBool::new(false));
+    let flood = {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            let clients: Vec<_> = (0..16)
+                .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+                .collect();
+            while !stop.load(Relaxed) {
+                for client in &clients {
+                    let _ = client.send_to(&[0; 64], listen);
+                }
+            }
+        })
+    };
+    agent.wait_for("flows handed over");
+    let (mut flows, mut buf) = (HashSet::new(), [0; 64]);
+    while flows.len() < 16 {
+        flows.insert(backend.recv_from(&mut buf).unwrap().1);
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        for &flow in &flows {
+            let _ = backend.send_to(&[0; 1200], flow);
+        }
+    }
+    stop.store(true, Relaxed);
+    flood.join().unwrap();
+    let status = std::fs::read_to_string(format!("/proc/{}/status", agent.child.id())).unwrap();
+    let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+    let peak: u64 = peak
+        .unwrap()
+        .trim()
+        .trim_end_matches(" kB")
+        .parse()
+        .unwrap();
+    assert!(peak < 100 << 10, "the agent took {peak} kB");
+}
+
+#[test]
 fn udp_flow_limit_counts_all_threads() {
     // One edge lane: under light load, all its flows stay on the same of the agent's
     // four threads.
