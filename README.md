@@ -252,11 +252,26 @@ The directory is mounted rather than the file, which editors replace: a mounted 
 would stay the old one. The image holds only the static binary. On the host, set
 `net.ipv4.tcp_fastopen = 3` on agents and `net.core.[rw]mem_max` to at least 8 MiB,
 the tunnel's socket buffers. Transparent agents need the routing rules on the host;
-Docker's default `NET_RAW` capability covers the rest on Linux 5.17 or later.
-Docker's default seccomp profile forbids io_uring, which agents then go without;
-`--security-opt seccomp=unconfined` lets them use it. An edge with `xdp` needs
-`--cap-add BPF --cap-add NET_ADMIN`, and enough locked memory, which `--ulimit
-memlock=-1` makes sure of.
+Docker's default `NET_RAW` capability covers the rest on Linux 5.17 or later. An
+edge with `xdp` needs `--cap-add BPF --cap-add NET_ADMIN`, and enough locked memory,
+which `--ulimit memlock=-1` makes sure of.
+
+Since version 25, Docker's default seccomp profile forbids io_uring, whose
+operations escape its filtering and whose kernel code has had its share of flaws.
+Agents then go without it, which they say when they start, for about 7 % more CPU.
+To let them use it, add it to Docker's own profile, here for Docker 29 or later,
+and again after upgrading Docker:
+
+```sh
+v=$(docker version --format '{{.Server.Version}}')
+curl -fsSL https://raw.githubusercontent.com/moby/moby/docker-v$v/vendor/github.com/moby/profiles/seccomp/default.json \
+  | jq '.syscalls += [{"names": ["io_uring_setup", "io_uring_enter", "io_uring_register"], "action": "SCMP_ACT_ALLOW"}]' \
+  > seccomp.json
+docker run -d --name rustyproxy --network host --security-opt seccomp=./seccomp.json \
+  -v ./config:/config:ro rustyproxy
+```
+
+`--security-opt seccomp=unconfined` works too, but filters nothing at all.
 
 ## Transparent upstreams
 
