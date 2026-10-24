@@ -101,11 +101,15 @@ datagrams of the size given, Mbit/s, loss and jitter. Loss counts what arrived
 against what was sent: iperf3's own count goes wrong with fragmented datagrams."""
 import json, sys
 
-end = json.load(sys.stdin)["end"]
-received = end["sum_received"]
-if sys.argv[1] == "tcp":
-    print(round(received["bits_per_second"] / 1e6))
+run = json.load(sys.stdin)
+end = run["end"]
+if "error" in run or not end["sum_sent"].get("packets", 1):
+    # Such as a server still busy with the run before.
+    print(f"failed: {run.get('error', 'nothing sent')}")
+elif sys.argv[1] == "tcp":
+    print(round(end["sum_received"]["bits_per_second"] / 1e6))
 else:
+    received = end["sum_received"]
     got = received["packets"] - received["lost_packets"]
     mbps = got * int(sys.argv[1]) * 8 / received["seconds"] / 1e6
     loss = 100 * (1 - got / end["sum_sent"]["packets"])
