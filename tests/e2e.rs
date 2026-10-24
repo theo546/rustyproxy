@@ -448,6 +448,38 @@ fn udp_round_trip() {
     }
 }
 
+/// Runs `spawn` with this thread on a single CPU, which the processes it starts
+/// inherit: as on an edge with one CPU.
+fn on_one_cpu<T>(spawn: impl FnOnce() -> T) -> T {
+    // SAFETY: plain syscalls on this thread's own CPU sets.
+    unsafe {
+        let mut all = std::mem::zeroed::<libc::cpu_set_t>();
+        let size = size_of::<libc::cpu_set_t>();
+        assert_eq!(libc::sched_getaffinity(0, size, &raw mut all), 0);
+        let first = (0..libc::CPU_SETSIZE as usize).find(|&cpu| libc::CPU_ISSET(cpu, &all));
+        let mut one = std::mem::zeroed::<libc::cpu_set_t>();
+        libc::CPU_SET(first.unwrap(), &mut one);
+        assert_eq!(libc::sched_setaffinity(0, size, &raw const one), 0);
+        let spawned = spawn();
+        assert_eq!(libc::sched_setaffinity(0, size, &raw const all), 0);
+        spawned
+    }
+}
+
+#[test]
+fn udp_on_one_cpu() {
+    // The edge's lanes then carry both ways on one thread each.
+    let backend = udp_echo("127.0.0.1");
+    let listen = free_port("127.0.0.1");
+    let edge = format!(r#"[{{"id":"game","protocol":"udp","listen":["{listen}"]}}]"#);
+    let agent =
+        format!(r#"[{{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#);
+    let _setup = on_one_cpu(|| setup("127.0.0.1", &edge, &agent));
+    for client in [(); 4].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap()) {
+        assert_eq!(udp_exchange(&client, listen, b"x"), b"x");
+    }
+}
+
 #[test]
 fn udp_keeps_the_order_of_each_flow() {
     // Interleaved, the clients' datagrams share tunnel datagrams, which the agent

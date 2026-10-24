@@ -39,7 +39,8 @@ carrying the service, the client address and the address the client reached:
   opens one upstream socket per client flow and closes it after `udp_timeout_secs`
   of silence.
 - **UDP threads**: the edge runs `udp_threads` lanes; the kernel spreads clients over
-  them, and each has its own tunnel socket. The agent hands each lane to one of its
+  them, and each has its own tunnel socket and a thread each way, or one for both
+  on a single CPU, where it packs better. The agent hands each lane to one of its
   threads, one per CPU, which owns those flows both ways. All of them batch with
   `recvmmsg`/`sendmmsg`, send runs of datagrams of one size to one destination as a
   single UDP GSO message, and get runs the kernel coalesced (GRO): the network stack

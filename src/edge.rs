@@ -3,7 +3,8 @@
 //! TCP clients each get their own tunnel connection. UDP needs no state at all:
 //! datagrams go to the agent as records carrying a [`Header`], and replies carry it
 //! back, telling which socket, client and source address to answer with. UDP runs on
-//! `udp_threads` lanes, each with its own tunnel socket and share of the clients.
+//! `udp_threads` lanes, each with its own tunnel socket, share of the clients and
+//! thread each way, or a single thread on a single CPU.
 //!
 //! The configuration can be reloaded: listeners that stay keep their sockets and
 //! connections, new connections and datagrams follow the new configuration.
@@ -58,7 +59,8 @@ struct UdpListener {
 /// The running edge, to reload.
 pub struct Handle {
     current: Arc<Current>,
-    /// One per lane: its tunnel socket, and its socket of each UDP listener by index.
+    /// One per lane: its socket of each UDP listener by index, and its tunnel socket
+    /// when one thread carries both ways.
     epolls: Arc<[Epoll]>,
     accepting: HashMap<SocketAddr, JoinHandle<()>>,
 }
@@ -75,10 +77,24 @@ pub fn start(config: &config::Edge) -> io::Result<Handle> {
         accepting: HashMap::new(),
     };
     handle.apply(config)?;
+    // On a single CPU, a second thread only adds switches, and clients' datagrams that
+    // pile up while replies go out pack better.
+    let split = std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
     for (index, tunnel) in tunnels.into_iter().enumerate() {
         let (current, epolls) = (handle.current.clone(), epolls.clone());
+        let replies = tunnel.try_clone()?;
+        let replies = if split {
+            let current = current.clone();
+            crate::spawn_thread(&format!("udp-{index}-down"), move || {
+                FromAgents::new(index, replies).run(&current)
+            })?;
+            None
+        } else {
+            Some(replies)
+        };
         crate::spawn_thread(&format!("udp-{index}"), move || {
-            Lane::new(index, tunnel)?.run(&current, &epolls[index])
+            let replies = replies.map(|replies| FromAgents::new(index, replies));
+            ToAgents::new(index, tunnel)?.run(&current, &epolls[index], replies)
         })?;
     }
     Ok(handle)
@@ -271,43 +287,44 @@ async fn forward(
 /// Epoll token of a lane's tunnel socket; listener sockets have their index.
 const TUNNEL: u64 = u64::MAX;
 
-/// One lane: its share of the clients to the agents, through its tunnel socket, and
-/// the agents' replies back to them.
-struct Lane {
+/// A lane's clients to the agents, packed through its tunnel socket.
+struct ToAgents {
     index: usize,
     tunnel: UdpSocket,
     batch: RecvBatch,
-    sends: SendBuf,
     packer: Packer,
-    /// The records of a batch from the agents, with their datagram and the range of
-    /// their payload.
-    records: Vec<(Header, usize, Range<usize>)>,
 }
 
-impl Lane {
+impl ToAgents {
     fn new(index: usize, tunnel: UdpSocket) -> io::Result<Self> {
         Ok(Self {
             index,
             packer: Packer::new(tunnel.local_addr()?.is_ipv6()),
             tunnel,
             batch: RecvBatch::new(),
-            sends: SendBuf::new(),
-            records: Vec::new(),
         })
     }
 
-    fn run(mut self, current: &Current, epoll: &Epoll) -> io::Result<()> {
-        epoll.add(self.tunnel.as_raw_fd(), TUNNEL)?;
+    /// With `replies`, carries them too, on the same thread.
+    fn run(
+        mut self,
+        current: &Current,
+        epoll: &Epoll,
+        mut replies: Option<FromAgents>,
+    ) -> io::Result<()> {
+        if replies.is_some() {
+            epoll.add(self.tunnel.as_raw_fd(), TUNNEL)?;
+        }
         loop {
             // Taken after the wait, so that it knows the listeners that woke it up.
             let mut edge = None;
             epoll.drain(None, |token| {
                 let edge = edge.get_or_insert_with(|| crate::snapshot(current));
-                if token == TUNNEL {
+                if let (TUNNEL, Some(replies)) = (token, &mut replies) {
                     // What clients sent so far leaves first: a batch of replies takes
                     // a while to send.
                     self.packer.flush(self.tunnel.as_raw_fd());
-                    self.on_agents(edge);
+                    replies.on_agents(edge);
                 } else if let Some(Some(listener)) = edge.udp.get(token as usize) {
                     self.on_clients(listener, token as u16);
                 }
@@ -342,6 +359,40 @@ impl Lane {
                 self.packer
                     .push(self.tunnel.as_raw_fd(), listener.agent, header, datagram);
             }
+        }
+    }
+}
+
+/// The agents' replies to a lane's clients, through its tunnel socket.
+struct FromAgents {
+    index: usize,
+    tunnel: UdpSocket,
+    batch: RecvBatch,
+    sends: SendBuf,
+    /// The records of a batch from the agents, with their datagram and the range of
+    /// their payload.
+    records: Vec<(Header, usize, Range<usize>)>,
+}
+
+impl FromAgents {
+    fn new(index: usize, tunnel: UdpSocket) -> Self {
+        Self {
+            index,
+            tunnel,
+            batch: RecvBatch::new(),
+            sends: SendBuf::new(),
+            records: Vec::new(),
+        }
+    }
+
+    fn run(mut self, current: &Current) -> io::Result<()> {
+        let epoll = Epoll::new()?;
+        epoll.add(self.tunnel.as_raw_fd(), TUNNEL)?;
+        loop {
+            let mut edge = None;
+            epoll.drain(None, |_| {
+                self.on_agents(edge.get_or_insert_with(|| crate::snapshot(current)));
+            })?;
         }
     }
 
