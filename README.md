@@ -262,7 +262,8 @@ for upstreams on the agent's host alike, without listing subnets. Requirements:
 `bench/` holds `rustyproxy-bench`, a load generator with echo servers. After `cargo
 build --release --workspace`, `target/release/rustyproxy-bench local
 target/release/rustyproxy` runs an edge and an agent on loopback under several
-loads; `udp` and `tcp` subcommands load a remote setup.
+loads; `udp` and `tcp` subcommands load a remote setup. [`bench/vps`](bench/vps)
+holds the scripts behind the measurements between VMs below.
 
 On loopback (Ryzen 5900X), CPU being the edge's and the agent's together:
 
