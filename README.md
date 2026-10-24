@@ -19,7 +19,7 @@ player ──► edge (public VPS) ══ WireGuard ══► agent (home server
   transparent connections spoofing the client address.
 - Configuration reloaded in place, without dropping players.
 - Optionally, UDP on the edge bypasses the kernel's network stack, through AF_XDP.
-- One binary of about 1 MB, 5 to 30 MB of RAM.
+- One binary of about 1 MB, using a few MB of RAM at rest and tens under heavy load.
 
 ## How it works
 
@@ -295,17 +295,23 @@ On loopback (Ryzen 5900X), CPU being the edge's and the agent's together:
 
 | Load | Result |
 |---|---|
-| TCP, 1 connection, echoed | 14 Gbit/s, 0.5 core |
-| TCP, 8 connections, echoed | 52-55 Gbit/s, 5 cores |
-| TCP, 200 players, 20 msg/s | p50 0.1 ms, p99 0.2 ms |
+| TCP, 1 connection, echoed | 18-19 Gbit/s, 0.75 core |
+| TCP, 8 connections, echoed | 52-55 Gbit/s, 4.7 cores |
+| TCP, 200 players, 20 msg/s | p50 0.1 ms, p99 0.17 ms |
 | UDP, 1 flow, 100k packets/s | no loss, p50 0.07 ms, 1.7 cores |
-| UDP, 500 players, 66 packets/s | no loss, p50 0.06 ms, 0.9 core |
-| UDP, 2000 players, 30 packets/s | no loss, p50 0.09 ms, 1.3 cores |
-| UDP, 1 flow, as fast as possible | 2.2-2.3 Gbit/s, 1.8 cores |
-| UDP, 8 flows, as fast as possible | 3.6-3.7 Gbit/s, 1.7 cores |
+| UDP, 500 players, 66 packets/s | no loss, p50 0.06-0.07 ms, 0.9 core |
+| UDP, 2000 players, 30 packets/s | no loss, p50 0.1 ms, 1.8-1.9 cores |
+| UDP, 1 flow, as fast as possible | 2.1-2.3 Gbit/s, 1.7 cores |
+| UDP, 8 flows, as fast as possible | 3.2-4.3 Gbit/s, 3.5-4 cores |
 
-At 2000 players, p99 is 0.2-0.5 ms with one lane, 0.12-0.13 ms with `udp_threads:
-4`: the agent's thread for a lane carries both ways.
+The agent's thread that a lane reaches gives flows away once busy more than three
+quarters of the time. At 2000 players sending 66 datagrams of 300 bytes per second,
+nothing is lost and p50 is 0.8-1.4 ms, where that thread alone loses 5-9 % with a
+p50 of 130 ms; at 3000, 10 % are lost rather than 40 %. Short of that, it costs CPU
+for little: the thread gives flows away before it is full, and each datagram
+handed over is copied once more. 2000 players at 30 datagrams per second take the
+agent a core rather than 0.6, and 8 flows as fast as possible 2.4-2.6 cores
+rather than 0.6.
 
 Between Hetzner VMs with shared vCPU (EPYC Genoa): the edge on one limited to 4, 2
 or 1 vCPU, the agent on a 4-vCPU one reached over WireGuard carried by phantun, and
@@ -313,24 +319,37 @@ players simulated from a third one, each sending 66 datagrams of 300 bytes per
 second; hosts tuned as below. Latencies include the 26 ms of the round trip between
 the three.
 
+Through the kernel, with one lane:
+
 | Players | Edge on 4 vCPU | 2 vCPU | 1 vCPU |
 |---|---|---|---|
-| 500 | < 0.1 % loss, p50 26.5 ms, p99 31 ms | < 0.1 % loss, p50 27 ms, p99 32-34 ms | < 0.1 % loss, p50 28 ms, p99 34-48 ms |
-| 1000 | < 0.1 % loss, p50 28-31 ms, p99 36-60 ms | < 0.1 % loss, p50 32-36 ms, p99 58 ms | 1-12 % loss, p50 80-180 ms |
-| 2000 | 34-35 % loss | 31-36 % loss | 55-63 % loss |
+| 500 | < 0.1 % loss, p50 26.5 ms, p99 29-31 ms | < 0.1 % loss, p50 27 ms, p99 31-35 ms | < 0.1 % loss, p50 28 ms, p99 35-43 ms |
+| 1000 | < 0.1 % loss, p50 29-32 ms, p99 48-60 ms | < 0.4 % loss, p50 37-39 ms, p99 76-111 ms | 18-19 % loss, p50 124-129 ms |
+| 2000 | 37-41 % loss | 43-46 % loss | 61-64 % loss |
 
-TCP over the same link, edge on 4 vCPU: 820-830 Mbit/s up, 710-740 Mbit/s down.
-Directly or over WireGuard alone, 1000 players lose almost nothing, with a p50 of
-26.5 and 27.7 ms on 4 vCPU, 27.3 and 34-35 ms on 1.
+With `xdp`:
 
-At 1000 players, rustyproxy takes half a core on the edge and 0.6 on the agent. With
-2000, a third of the datagrams are lost: about a fifth never reach the edge's VM,
-and the agent's thread, which sends and receives each datagram on its player's own
-socket, reaches its limit. With one vCPU, the edge shares it with phantun, which is
-not enough for 1000 players.
+| Players | Edge on 4 vCPU | 2 vCPU | 1 vCPU |
+|---|---|---|---|
+| 500 | < 0.1 % loss, p50 26.5 ms, p99 29 ms | < 0.1 % loss, p50 27 ms, p99 32-35 ms | < 0.1 % loss, p50 27-28 ms, p99 33-34 ms |
+| 1000 | < 0.1 % loss, p50 29-29.5 ms, p99 37-41 ms | < 0.3 % loss, p50 30.5-31.5 ms, p99 41-69 ms | 0.06-0.6 % loss, p50 43-45 ms, p99 77-79 ms |
+| 2000 | 39 % loss | 35-37 % loss | 37-45 % loss |
 
-With `udp_threads: 4` on the edge, 1000 players lose 0.04-0.2 % with a p50 of 31-35
-ms on 4 vCPU, 0.5-0.6 % and 36-43 ms on 2: each lane only packs its own clients'
+TCP over the same link, edge on 4 vCPU: 760 Mbit/s up, 610-640 Mbit/s down.
+Directly or over WireGuard alone, 1000 players lose almost nothing, with a p50 of 27
+and 29-29.5 ms on 4 vCPU, 28-29 and 33-43 ms on 1, or 27-27.5 and 28 ms there with
+`xdp`.
+
+At 1000 players, rustyproxy takes half a core on the edge, 0.2-0.35 with `xdp`, and
+0.4-0.65 on the agent, about 7 % less than without io_uring. With `xdp`, the edge's
+VM as a whole, kernel and phantun included, uses 10-20 % less CPU over phantun,
+30-50 % less directly; on one vCPU, which the edge shares with phantun, that is what
+lets 1000 players through. From 2000 players on, every version loses about as much,
+directly too: the VMs' network drops the packets, not rustyproxy. `xdp` still cuts
+the p50 of what gets through by a quarter to a half.
+
+With `udp_threads: 4` on the edge, 1000 players lose 0.5-1.5 % with a p50 of 42-48
+ms on 4 vCPU, 0.2-0.5 % and 41-43 ms on 2: each lane only packs its own clients'
 datagrams together, so phantun gets more packets. Over links where packets cost
 little, more lanes raise the ceiling instead.
 
@@ -344,23 +363,24 @@ four; the same with 1200-byte datagrams (`-l 1200`). What gets through:
 
 | Link | Datagrams | Link alone | Through rustyproxy | `udp_threads: 4` |
 |---|---|---|---|---|
-| Direct | 1400 B | 2.5-3.1 Gbit/s | 2.0-2.2 Gbit/s | 3.0-3.1 Gbit/s |
-| Direct | 1200 B | 2.7-2.8 Gbit/s | 1.5-1.9 Gbit/s | 2.7-2.8 Gbit/s |
-| WireGuard | 1400 B | almost nothing, fragmented | 130-310 Mbit/s, fragmented | 13 Mbit/s, fragmented |
-| WireGuard | 1200 B | 1.2-1.3 Gbit/s | 1.6-1.9 Gbit/s | 1.5-1.7 Gbit/s |
-| WireGuard over phantun | 1400 B | 650-700 Mbit/s | 300-310 Mbit/s, fragmented | 290 Mbit/s, fragmented |
-| WireGuard over phantun | 1200 B | 510-530 Mbit/s | 590-600 Mbit/s | 570 Mbit/s |
+| Direct | 1400 B | 3.1-3.2 Gbit/s | 2.2-2.3 Gbit/s | 3.1-3.2 Gbit/s |
+| Direct | 1200 B | 2.6-2.8 Gbit/s | 1.85-1.95 Gbit/s | 2.6-2.8 Gbit/s |
+| WireGuard | 1400 B | almost nothing, fragmented | 20-500 Mbit/s, fragmented | 13 Mbit/s, fragmented |
+| WireGuard | 1200 B | 1.15 Gbit/s | 1.75-1.9 Gbit/s | 1.75 Gbit/s |
+| WireGuard over phantun | 1400 B | 590-650 Mbit/s | 320 Mbit/s, fragmented | 300 Mbit/s, fragmented |
+| WireGuard over phantun | 1200 B | 550-570 Mbit/s | 565-580 Mbit/s | 580-595 Mbit/s |
 
-- With one lane, the agent's thread fills a vCPU at 1.5-2.2 Gbit/s, 160 000 to
-  200 000 datagrams per second; four lanes carry what the direct link does alone.
-  Over WireGuard and phantun, one lane carries as much as four.
+- With one lane, the agent's thread that packs its replies fills a vCPU at about
+  200 000 datagrams per second, 2 Gbit/s, while the others read and send for it;
+  four lanes carry what the direct link does alone. Over WireGuard and phantun, one
+  lane carries as much as four.
 - WireGuard carries more under rustyproxy than alone: rustyproxy hands it runs of
   datagrams as single GSO messages, where iperf3 sends one datagram per call.
 - A 1400-byte datagram takes 1428 bytes as an IP packet: more than WireGuard's
   default 1420-byte MTU, and with rustyproxy's 22 bytes, more than the 1428 of
   WireGuard over phantun too. The kernel then sends it as two fragments, and at
-  these rates most of them are lost. Game datagrams usually stay around 1200 bytes,
-  which fit everywhere.
+  these rates most of them are lost, more or fewer from one run to the next. Game
+  datagrams usually stay around 1200 bytes, which fit everywhere.
 
 ### Tuning the hosts
 
@@ -395,8 +415,9 @@ cargo test --workspace
 ```
 
 `nix flake check` also builds the package and boots client, edge, agent and backend
-VMs to check what upstreams see over IPv4 and IPv6, that agent and edge reload
-without restarting, and that the edge limits a connection flood.
+VMs to check what upstreams see over IPv4 and IPv6, that clients' UDP bypasses the
+edge's kernel through AF_XDP, that agent and edge reload without restarting, and
+that the edge limits a connection flood.
 
 Miri runs the unit tests under both of its aliasing models. It cannot make system
 calls: those of `src/udp.rs` go to a stand-in kernel, `src/udp/kernel.rs`, which
