@@ -18,6 +18,7 @@ player ──► edge (public VPS) ══ WireGuard ══► agent (home server
 - Real client addresses for upstreams: PROXY protocol v1/v2 (v2 for UDP too), or
   transparent connections spoofing the client address.
 - Configuration reloaded in place, without dropping players.
+- Optionally, UDP on the edge bypasses the kernel's network stack, through AF_XDP.
 - One binary of about 1 MB, 5 to 30 MB of RAM.
 
 ## How it works
@@ -52,6 +53,14 @@ carrying the service, the client address and the address the client reached:
   datagram. Players' datagrams are mostly alone in their flow's socket: through
   io_uring, the agent sends and receives those of all its flows with one system call
   rather than one each.
+- **AF_XDP**: with `xdp`, an XDP program on the edge's network cards hands the UDP
+  datagrams addressed to its listeners, as the card received them, to AF_XDP
+  sockets, one per receive queue, which the lanes read: the kernel's network stack
+  never sees them. Replies to the clients met that way leave as frames the edge
+  builds, to the MAC address the client's last datagram came from, so there is no
+  neighbor table to consult. The kernel still carries everything else, fragments
+  included, the replies too large for the interface's MTU, and those of clients not
+  met yet. The program goes away with the edge.
 
 An agent trusts whatever reaches its tunnel address: anyone able to send it traffic
 can reach its upstreams, with any client address. Bind it to the WireGuard address
@@ -100,6 +109,7 @@ address needs a restart.
 | `services[].agent` | Agent to forward to. Can be left out when there is only one. |
 | `services[].hosts` | For `minecraft`: agents by hostname, case-insensitive. Other hostnames go to `agent`. |
 | `udp_threads` | UDP lanes, 1 by default. A lane packs the datagrams of its own clients together: one sends the fewest packets, which WireGuard and phantun are charged for. More lanes raise the UDP ceiling over links that are not, see [Performance](#performance). Changes on restart. |
+| `xdp` | Network interfaces whose UDP datagrams to the listeners go through AF_XDP, none by default; each receive queue goes to lane `queue % udp_threads`. Needs `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, 4 MiB of locked memory per queue, and an MTU of at most 1778. Where it cannot, the edge says why and carries everything through the kernel. Datagrams taken that way cross neither nftables nor iptables. Changes on restart. |
 
 A `minecraft` service on the edge reads the handshake to pick the agent, which then
 routes the hostname to an upstream.
@@ -226,6 +236,10 @@ Players already connected are never limited. See `limits.*`.
 `transparent.enable` sets up the routing below and grants `CAP_NET_RAW`. It needs
 nftables and systemd-networkd (`networking.useNetworkd`).
 
+An edge with `xdp` gets the capabilities, the `bpf` system call and the locked
+memory it needs. The rate limits above never see the UDP datagrams it takes that
+way: the module warns when both are on.
+
 ### Docker
 
 ```sh
@@ -240,7 +254,9 @@ would stay the old one. The image holds only the static binary. On the host, set
 the tunnel's socket buffers. Transparent agents need the routing rules on the host;
 Docker's default `NET_RAW` capability covers the rest on Linux 5.17 or later.
 Docker's default seccomp profile forbids io_uring, which agents then go without;
-`--security-opt seccomp=unconfined` lets them use it.
+`--security-opt seccomp=unconfined` lets them use it. An edge with `xdp` needs
+`--cap-add BPF --cap-add NET_ADMIN`, and enough locked memory, which `--ulimit
+memlock=-1` makes sure of.
 
 ## Transparent upstreams
 
@@ -393,9 +409,11 @@ MIRIFLAGS=-Zmiri-tree-borrows nix develop .#miri -c cargo miri test --bin rustyp
 ```
 
 Dependencies: `tokio` (TCP and timers), `socket2` (socket options; also used by
-tokio), `libc` (`splice`, `recvmmsg`, `sendmmsg`, `epoll`, io_uring's system calls,
-`sigwait`), `serde` and `serde_json` (configuration). The io_uring used is small
-enough to be written here, in `src/uring.rs`, rather than taken from a crate. With their own dependencies that makes 16 crates
+tokio), `libc` (`splice`, `recvmmsg`, `sendmmsg`, `epoll`, io_uring's, AF_XDP's and
+`bpf`'s system calls, `sigwait`), `serde` and `serde_json` (configuration). The
+io_uring, AF_XDP and XDP code used is small enough to be written here, in
+`src/uring.rs` and `src/xdp/`, rather than taken from crates or built with an eBPF
+toolchain. With their own dependencies that makes 16 crates
 built on Linux, 5 of them only at build time for serde's derive.
 
 ## License

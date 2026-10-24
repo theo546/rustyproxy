@@ -26,10 +26,12 @@ bench/vps/hops.sh phantun 2000 after=/tmp/after/rustyproxy
 bench/vps/teardown.sh
 ```
 
-Versions to compare are given as `NAME=BINARY`, or `NAME=BINARY:LANES` to set the
-edge's `udp_threads`. Each run starts them on edge and agent and stops them when it
-ends. Their edge configuration names its agents, so versions from before the
-`agents` setting do not run.
+Versions to compare are given as `NAME=BINARY`, `NAME=BINARY:LANES` to set the
+edge's `udp_threads`, and `:xdp` at the end for its players' datagrams to go
+through AF_XDP on the edge VM's external interface, which only one version at a
+time can. Each run starts them on edge and agent and stops them when it ends.
+Their edge configuration names its agents, so versions from before the `agents`
+setting do not run.
 
 - **`iperf.sh`**: `iperf3 -R -u -b 1000m -t 30 -P 5` from the edge, 5 UDP flows of
   1 Gbit/s from the agent's side, over each link alone and through each version, in
@@ -38,8 +40,9 @@ ends. Their edge configuration names its agents, so versions from before the
 - **`players.sh`**: players sending 300-byte datagrams 66 times a second (`SIZE`,
   `PPS`) to the echo, through each version over each of `LINKS` (phantun by
   default), for each of `COUNTS` players, with the edge limited to each of `CPUS`
-  vCPU. Loss, p50 and p99 of the round trips, CPU of each side. Versions take turns,
-  over `ROUNDS` rounds.
+  vCPU. Loss, p50 and p99 of the round trips, CPU of each side, and of the whole
+  edge VM, which counts what its kernel spends on the network: AF_XDP spares mostly
+  that. Versions take turns, over `ROUNDS` rounds.
 - **`hops.sh`**: one players run, with each VM's packet counters around it and the
   UDP sockets that queue or drop halfway through: where datagrams wait or get lost.
 

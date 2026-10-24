@@ -1,7 +1,8 @@
 # Boots a client, an edge, an agent and a backend and checks, over IPv4 and IPv6,
 # what address upstreams see: the client's for transparent upstreams (behind the
-# agent or on the agent itself), the agent's otherwise. Then reloads the agent and
-# the edge, and floods the edge with new connections.
+# agent or on the agent itself), the agent's otherwise. The edge takes UDP from
+# clients through AF_XDP. Then reloads the agent and the edge, and floods the edge
+# with new connections.
 #
 # The test driver numbers nodes alphabetically and gives node N the addresses
 # 192.168.V.N and 2001:db8:V::N on each of its VLANs V.
@@ -222,6 +223,8 @@ pkgs.testers.runNixOSTest {
         settings = {
           role = "edge";
           agents.agent = "192.168.1.1:5689";
+          # The clients' VLAN.
+          xdp = [ "eth2" ];
           services = bothProtocols (
             id: protocol: {
               inherit id protocol;
@@ -262,6 +265,22 @@ pkgs.testers.runNixOSTest {
     check(7000, "192.168.3.3", "2001:db8:3::3")
     check(7001, "192.168.3.3", "2001:db8:3::3")
     check(7002, "192.168.2.1", "192.168.2.1")
+
+    with subtest("UDP from clients bypasses the edge's kernel through AF_XDP"):
+        edge.succeed("journalctl -u rustyproxy | grep -q 'xdp on eth2'")
+
+        # Through the kernel, each query takes two datagrams in: the client's, and the
+        # agent's reply; through AF_XDP, only the agent's. Addresses that came up after
+        # the edge started are taken within seconds.
+        def bypassed(edge_ip):
+            edge.succeed("nstat -n")
+            for _ in range(5):
+                client.succeed(f"query udp {edge_ip} 7002")
+            counted = edge.succeed("nstat -z UdpInDatagrams Udp6InDatagrams | awk 'NR>1 {n += $2} END {print n}'")
+            return int(counted) == 5
+
+        for edge_ip in ["192.168.3.4", "2001:db8:3::4"]:
+            retry(lambda _: bypassed(edge_ip), timeout_seconds=30)
 
     with subtest("the agent reloads its configuration in place"):
         pid = agent.succeed("systemctl show -P MainPID rustyproxy")

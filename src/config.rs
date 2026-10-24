@@ -23,6 +23,9 @@ pub struct Edge {
     /// sends the fewest packets: the default, as tunnels pay per packet.
     #[serde(default = "default_lanes")]
     pub udp_threads: NonZeroUsize,
+    /// Network interfaces whose UDP datagrams to the listeners go through AF_XDP.
+    #[serde(default)]
+    pub xdp: Vec<String>,
     pub services: Vec<EdgeService>,
 }
 

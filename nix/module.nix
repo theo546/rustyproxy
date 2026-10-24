@@ -17,6 +17,7 @@ let
   isAgent = cfg.settings.role == "agent";
   inherit (cfg) limits transparent;
   useLimits = limits.enable && !isAgent;
+  useXdp = !isAgent && (cfg.settings.xdp or [ ]) != [ ];
 
   port = address: lib.toInt (lib.last (lib.splitString ":" address));
   # Minecraft services are TCP.
@@ -38,7 +39,13 @@ let
 
   capabilities =
     lib.optional (lib.any (port: port < 1024) boundPorts) "CAP_NET_BIND_SERVICE"
-    ++ lib.optional transparent.enable "CAP_NET_RAW";
+    ++ lib.optional transparent.enable "CAP_NET_RAW"
+    # Loading the XDP program and its maps, attaching it, and AF_XDP sockets.
+    ++ lib.optionals useXdp [
+      "CAP_BPF"
+      "CAP_NET_ADMIN"
+      "CAP_NET_RAW"
+    ];
 
   # Connections opened by the agent carry `mark`, saved in conntrack. Their replies,
   # coming back from a container bridge or from a local server, get `replyMark`,
@@ -105,8 +112,8 @@ in
       description = ''
         Configuration of this node, written to /etc/rustyproxy.json. See the README
         for the format of edge and agent configurations. Changes are reloaded in
-        place, except a new tunnel address on an agent or new `udp_threads`, which
-        restart it.
+        place, except a new tunnel address on an agent, or new `udp_threads`,
+        `udp_io_uring` or `xdp`, which restart it.
       '';
       example = lib.literalExpression ''
         {
@@ -190,6 +197,11 @@ in
       }
     ];
 
+    warnings = lib.optional (useXdp && useLimits) ''
+      services.rustyproxy.limits do not apply to UDP datagrams the edge takes through
+      XDP, which nftables never sees.
+    '';
+
     services.rustyproxy.settings.mark = lib.mkIf transparent.enable (lib.mkDefault 123);
 
     # Weaker than mkDefault: any other definition wins, without conflicting.
@@ -250,6 +262,8 @@ in
       reloadTriggers = [ configFile ];
       restartTriggers = lib.optional isAgent cfg.settings.tunnel ++ [
         (cfg.settings.udp_threads or null)
+        (cfg.settings.udp_io_uring or null)
+        (cfg.settings.xdp or null)
       ];
       serviceConfig = {
         ExecStart = "${lib.getExe cfg.package} /etc/rustyproxy.json";
@@ -262,24 +276,32 @@ in
         # capabilities, the clock, hostname, kernel and cgroup settings are moot.
         DynamicUser = true;
         AmbientCapabilities = capabilities;
+        # AF_XDP sockets lock their frames in memory.
+        LimitMEMLOCK = lib.mkIf useXdp "infinity";
         LockPersonality = true;
         MemoryDenyWriteExecute = true;
         PrivateDevices = true;
         ProcSubset = "pid";
         ProtectHome = true;
         ProtectProc = "invisible";
-        # AF_UNIX for nscd, through which NixOS resolves host names.
+        # AF_UNIX for nscd, through which NixOS resolves host names; AF_NETLINK for
+        # the addresses of XDP's interfaces.
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"
           "AF_UNIX"
+        ]
+        ++ lib.optionals useXdp [
+          "AF_NETLINK"
+          "AF_XDP"
         ];
         RestrictNamespaces = true;
         SystemCallArchitectures = "native";
         SystemCallFilter = [
           "@system-service"
           "~@privileged"
-        ];
+        ]
+        ++ lib.optional useXdp "bpf";
       };
     };
   };

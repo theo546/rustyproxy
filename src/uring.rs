@@ -10,6 +10,7 @@ use std::ptr;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
+use crate::mmap::Map;
 use crate::proxy_protocol;
 
 // From linux/io_uring.h, which libc does not cover.
@@ -117,49 +118,6 @@ struct Cqe {
     flags: u32,
 }
 
-/// Memory shared with the kernel.
-struct Map {
-    ptr: *mut u8,
-    len: usize,
-}
-
-impl Map {
-    fn new(fd: RawFd, len: usize, offset: libc::off_t) -> io::Result<Self> {
-        // SAFETY: a fresh shared mapping of the ring's own memory.
-        let ptr = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_POPULATE,
-                fd,
-                offset,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            ptr: ptr.cast(),
-            len,
-        })
-    }
-
-    /// # Safety
-    /// `offset` must be within the mapping and aligned for a `T`.
-    unsafe fn at<T>(&self, offset: u32) -> *mut T {
-        // SAFETY: guaranteed by the caller.
-        unsafe { self.ptr.add(offset as usize).cast() }
-    }
-}
-
-impl Drop for Map {
-    fn drop(&mut self) {
-        // SAFETY: unmaps exactly what `new` mapped, which nothing uses any more.
-        unsafe { libc::munmap(self.ptr.cast(), self.len) };
-    }
-}
-
 /// What a queued send points to, until it completes.
 struct Send {
     msg: libc::msghdr,
@@ -207,13 +165,13 @@ impl Ring {
         let fd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
         let (sq, cq) = (&params.sq_off, &params.cq_off);
         // Both queues share a mapping since Linux 5.4.
-        let rings = Map::new(
+        let rings = Map::shared(
             fd.as_raw_fd(),
             (sq.array as usize + params.sq_entries as usize * size_of::<u32>())
                 .max(cq.cqes as usize + params.cq_entries as usize * size_of::<Cqe>()),
             OFF_SQ_RING,
         )?;
-        let sqes = Map::new(
+        let sqes = Map::shared(
             fd.as_raw_fd(),
             params.sq_entries as usize * size_of::<Sqe>(),
             OFF_SQES,
@@ -221,9 +179,9 @@ impl Ring {
         // SAFETY: the kernel gave these offsets into the mapping, aligned for their type.
         let (sq_mask, cq_mask, array) = unsafe {
             (
-                *rings.at::<u32>(sq.ring_mask),
-                *rings.at::<u32>(cq.ring_mask),
-                rings.at::<u32>(sq.array),
+                *rings.at::<u32>(sq.ring_mask.into()),
+                *rings.at::<u32>(cq.ring_mask.into()),
+                rings.at::<u32>(sq.array.into()),
             )
         };
         // Entries are always taken in order: slot `i` of the queue is entry `i`.
@@ -235,15 +193,15 @@ impl Ring {
         let send = || unsafe { std::mem::zeroed::<Send>() };
         Ok(Self {
             // SAFETY: as above.
-            sq_tail: unsafe { rings.at(sq.tail) },
+            sq_tail: unsafe { rings.at(sq.tail.into()) },
             sq_mask,
             // SAFETY: as above.
-            cq_head: unsafe { rings.at(cq.head) },
+            cq_head: unsafe { rings.at(cq.head.into()) },
             // SAFETY: as above.
-            cq_tail: unsafe { rings.at(cq.tail) },
+            cq_tail: unsafe { rings.at(cq.tail.into()) },
             cq_mask,
             // SAFETY: as above.
-            cqes: unsafe { rings.at(cq.cqes) },
+            cqes: unsafe { rings.at(cq.cqes.into()) },
             tail: 0,
             queued: 0,
             entries: params.sq_entries,

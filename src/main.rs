@@ -5,12 +5,14 @@ mod agent;
 mod config;
 mod edge;
 mod minecraft;
+mod mmap;
 mod net;
 mod proto;
 mod proxy_protocol;
 mod splice;
 mod udp;
 mod uring;
+mod xdp;
 
 use std::io;
 use std::mem::MaybeUninit;
@@ -50,7 +52,7 @@ fn main() -> ExitCode {
 
     // Blocked before the runtime spawns its threads so that only `sigwait` sees them.
     let signals = block_signals();
-    raise_fd_limit();
+    raise_limits();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -136,15 +138,18 @@ fn block_signals() -> libc::sigset_t {
 }
 
 /// Every tunnelled TCP connection needs two sockets and every UDP flow one, so the
-/// usual 1024 soft limit is far too low; the hard limit is ours to take.
-fn raise_fd_limit() {
-    let mut limit = MaybeUninit::<libc::rlimit>::uninit();
-    // SAFETY: getrlimit fully initializes `limit` when it returns 0.
-    unsafe {
-        if libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) == 0 {
-            let mut limit = limit.assume_init();
-            limit.rlim_cur = limit.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit);
+/// usual 1024 soft limit is far too low; AF_XDP sockets lock their frames in memory.
+/// Hard limits are ours to take.
+fn raise_limits() {
+    for resource in [libc::RLIMIT_NOFILE, libc::RLIMIT_MEMLOCK] {
+        let mut limit = MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: getrlimit fully initializes `limit` when it returns 0.
+        unsafe {
+            if libc::getrlimit(resource, limit.as_mut_ptr()) == 0 {
+                let mut limit = limit.assume_init();
+                limit.rlim_cur = limit.rlim_max;
+                libc::setrlimit(resource, &raw const limit);
+            }
         }
     }
 }

@@ -20,16 +20,22 @@ on() { # host command
 declare -A VIA=([direct]=$AGENT [wireguard]=10.199.0.2 [phantun]=10.100.0.2)
 declare -A LINK=([direct]=1 [wireguard]=2 [phantun]=3)
 
-# Starts each NAME=BINARY[:LANES] on edge and agent. Version v, numbered from 1 in
-# order, has its agent for link l on port 57vl, and its edge forwards 127.0.0.1:54vl
-# (iperf3, TCP and UDP) and [::]:76vl (UDP echo) over that link. LANES sets the
-# edge's udp_threads, which versions before it do not know.
+# Starts each NAME=BINARY[:LANES][:xdp] on edge and agent. Version v, numbered from 1
+# in order, has its agent for link l on port 57vl, and its edge forwards
+# 127.0.0.1:54vl (iperf3, TCP and UDP) and [::]:76vl (UDP echo) over that link. LANES
+# sets the edge's udp_threads, which versions before it do not know; xdp has it take
+# its players' datagrams through AF_XDP on the edge's external interface, which only
+# one version at a time can.
 deploy() {
   undeploy
-  local v=0 spec name binary lanes threads link l agents services
+  local v=0 spec name binary lanes xdp threads link l agents services
   for spec in "$@"; do
     v=$((v + 1))
-    name=${spec%%=*} binary=${spec#*=} lanes=
+    name=${spec%%=*} binary=${spec#*=} lanes='' xdp=''
+    if [[ $binary == *:xdp ]]; then
+      binary=${binary%:xdp}
+      xdp="\"xdp\":[\"$(on "$EDGE" 'ip route get 1.1.1.1 | grep -oP "dev \K\S+"')\"],"
+    fi
     if [[ $binary == *:* ]]; then
       lanes=${binary##*:} binary=${binary%:*}
     fi
@@ -58,7 +64,7 @@ EOF
     threads=${lanes:+"\"udp_threads\":$lanes,"}
     on "$EDGE" "cat > $OPT/edge-$name.json && systemd-run -q --unit rpbench-edge-$name \
       -p LimitNOFILE=1048576 $OPT/bin-$name $OPT/edge-$name.json" <<EOF
-{"role":"edge","agents":{$agents},$threads"services":[$services]}
+{"role":"edge","agents":{$agents},$threads$xdp"services":[$services]}
 EOF
   done
   sleep 1
@@ -91,6 +97,21 @@ ticks() { # host unit...
       if [ \"\${pid:-0}\" -gt 0 ]; then awk '{printf \"%d \", \$14 + \$15}' /proc/\$pid/stat
       else printf '0 '; fi
     done; awk '{print int(\$1 * 100)}' /proc/uptime"
+}
+
+# Busy and total ticks of all the host's CPUs: its kernel's network stack works for
+# no process in particular.
+busy() { # host
+  on "$1" "awk '/^cpu / {print \$2 + \$3 + \$4 + \$7 + \$8, \$2 + \$3 + \$4 + \$5 + \$6 + \$7 + \$8 + \$9}' /proc/stat"
+}
+
+# Between two busy outputs, the host's CPUs in use, in cores.
+cores() { # before after cpus
+  local -a before after
+  read -ra before <<<"$1"
+  read -ra after <<<"$2"
+  awk -v b=$((after[0] - before[0])) -v t=$((after[1] - before[1])) -v n="$3" \
+    'BEGIN { printf "%.2f", n * b / t }'
 }
 
 # Between two ticks outputs, each unit's CPU in % of a core.
