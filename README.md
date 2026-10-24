@@ -18,7 +18,7 @@ player ──► edge (public VPS) ══ WireGuard ══► agent (home server
 - Real client addresses for upstreams: PROXY protocol v1/v2 (v2 for UDP too), or
   transparent connections spoofing the client address.
 - Configuration reloaded in place, without dropping players.
-- One binary of about 1 MB, a few MB of RAM.
+- One binary of about 1 MB, 5 to 30 MB of RAM.
 
 ## How it works
 
@@ -268,55 +268,64 @@ On loopback (Ryzen 5900X), CPU being the edge's and the agent's together:
 | Load | Result |
 |---|---|
 | TCP, 1 connection, echoed | 14 Gbit/s, 0.5 core |
-| TCP, 8 connections, echoed | 55 Gbit/s, 5.1 cores |
-| TCP, 200 players, 20 msg/s | p50 0.5 ms, p99 3.2 ms |
-| UDP, 1 flow, 100k packets/s | no loss, p50 0.05 ms |
-| UDP, 500 players, 66 packets/s | no loss, p50 0.06 ms |
-| UDP, 2000 players, 30 packets/s | no loss, p50 0.07 ms |
-| UDP, 1 flow, as fast as possible | 2.0 Gbit/s |
+| TCP, 8 connections, echoed | 53-54 Gbit/s, 4.9 cores |
+| TCP, 200 players, 20 msg/s | p50 0.1 ms, p99 0.2 ms |
+| UDP, 1 flow, 100k packets/s | no loss, p50 0.07 ms, 1.3 cores |
+| UDP, 500 players, 66 packets/s | no loss, p50 0.06 ms, 0.8 core |
+| UDP, 2000 players, 30 packets/s | no loss, p50 0.08 ms, 1.1 cores |
+| UDP, 1 flow, as fast as possible | 2.1-2.5 Gbit/s, 1.4 cores |
+| UDP, 8 flows, as fast as possible | 2.5-3.8 Gbit/s, 1.2 cores |
 
-Production-like setup: edge on a Hetzner VM limited to 2 or 1 shared vCPU (EPYC
-Genoa), agent on a Ryzen 5900X at home reached over WireGuard and phantun, players
-simulated from another VM at 66 packets/s each, hosts tuned as below. Latencies
-include the 15 ms between the VMs and the home connection.
+A lane carries both directions on one thread on each side: at 2000 players, p99 is
+mostly 0.2-0.5 ms with one, 0.15 ms with `udp_threads: 4`.
 
-| Load | 2 vCPU | 1 vCPU |
-|---|---|---|
-| UDP, 250 players | no loss, p50 15 ms | no loss, p50 16 ms |
-| UDP, 500 players | 0.01-0.3 % loss, p50 18 ms | 0-0.6 % loss, p50 22-29 ms |
-| UDP, 1000 players | 0.7-1.2 % loss, p50 28-32 ms | 42-45 % loss |
-| TCP, upload / download | 623 / 529 Mbit/s | 471 / 390 Mbit/s |
+Between Hetzner VMs with shared vCPU (EPYC Genoa): the edge on one limited to 4, 2
+or 1 vCPU, the agent on a 4-vCPU one reached over WireGuard carried by phantun, and
+players simulated from a third one, each sending 66 datagrams of 300 bytes per
+second; hosts tuned as below. Latencies include the 26 ms of the round trip between
+the three.
 
-On the edge, phantun takes about as much CPU as rustyproxy; with one vCPU, 1000
-players fill the core. From 500 players on, loss varies from one run to the next,
-and these VMs drop packets even with CPU to spare, other traffic between them too:
-the limit is their network, not the proxy.
+| Players | Edge on 4 vCPU | 2 vCPU | 1 vCPU |
+|---|---|---|---|
+| 500 | < 0.1 % loss, p50 26.5 ms, p99 30 ms | < 0.1 % loss, p50 27 ms, p99 34 ms | < 0.1 % loss, p50 28 ms, p99 34-37 ms |
+| 1000 | < 0.1 % loss, p50 28-29 ms, p99 42-45 ms | < 0.1 % loss, p50 32-37 ms, p99 54-57 ms | 3-6 % loss, p50 110-150 ms |
+| 2000 | 34-35 % loss | 31-32 % loss | 63 % loss |
 
-Between the two VMs with 4 vCPU each, the proxy carries what the bare tunnel
-carries: TCP 620-850 Mbit/s, UDP 600 Mbit/s without loss. The tunnel is what limits
-it: the VMs reach 7 Gbit/s directly and 1.3-1.9 Gbit/s over WireGuard alone, and
-phantun, at more than a core on each side, halves that.
+TCP over the same link, edge on 4 vCPU: 790 Mbit/s up, 710-740 Mbit/s down.
+
+At 1000 players, rustyproxy takes half a core on the edge and 0.6 on the agent. With
+2000, a third of the datagrams are lost while it takes 0.4 and 0.6: what gives in
+is phantun, or the network between the VMs. With one vCPU, the edge shares it with
+phantun, which is not enough for 1000 players.
+
+With `udp_threads: 4` on the edge, 1000 players lose 0.05-0.2 % with a p50 of 31-32
+ms on 4 vCPU, 0.7 % and 39-41 ms on 2: each lane only packs its own clients'
+datagrams together, so phantun gets more packets. Over links where packets cost
+little, more lanes raise the ceiling instead.
 
 ### UDP through each link
 
 `iperf3 -c <IP> -p <PORT> -R -u -l 1400 -b 1000m -t 30 -P 5` sends 5 UDP flows of
-1 Gbit/s from the server to the client, 5 Gbit/s in all, here between the two
-4-vCPU VMs: client next to the edge, server next to the agent. Each link carries it
-alone, then with rustyproxy over it; the same with 1200-byte datagrams (`-l 1200`).
-What gets through:
+1 Gbit/s from the server to the client, 5 Gbit/s in all, here between the edge's
+VM, on 4 vCPU, and the agent's: client next to the edge, server next to the agent.
+Each link carries it alone, then with rustyproxy over it, with one lane and with
+four; the same with 1200-byte datagrams (`-l 1200`). What gets through:
 
-| Link | Datagrams | Link alone | Through rustyproxy |
-|---|---|---|---|
-| Direct | 1400 B | 2.9-3.0 Gbit/s | 1.2 Gbit/s |
-| Direct | 1200 B | 2.6-2.7 Gbit/s | 1.0-1.2 Gbit/s |
-| WireGuard | 1400 B | almost nothing, fragmented | 250-640 Mbit/s, fragmented |
-| WireGuard | 1200 B | 1.2-1.3 Gbit/s | 1.0 Gbit/s |
-| WireGuard over phantun | 1400 B | 620-650 Mbit/s | 315 Mbit/s, fragmented |
-| WireGuard over phantun | 1200 B | 470-560 Mbit/s | 525-540 Mbit/s |
+| Link | Datagrams | Link alone | Through rustyproxy | `udp_threads: 4` |
+|---|---|---|---|---|
+| Direct | 1400 B | 2.9-3.2 Gbit/s | 1.9-2.4 Gbit/s | 3.0-3.2 Gbit/s |
+| Direct | 1200 B | 2.6-2.7 Gbit/s | 1.7-1.9 Gbit/s | 2.5-2.6 Gbit/s |
+| WireGuard | 1400 B | almost nothing, fragmented | 280-310 Mbit/s, fragmented | 10-70 Mbit/s, fragmented |
+| WireGuard | 1200 B | 1.2 Gbit/s | 1.5-1.9 Gbit/s | 1.7-1.8 Gbit/s |
+| WireGuard over phantun | 1400 B | 650-700 Mbit/s | 300 Mbit/s, fragmented | 290-320 Mbit/s, fragmented |
+| WireGuard over phantun | 1200 B | 540 Mbit/s | 580 Mbit/s | 580-600 Mbit/s |
 
-- rustyproxy forwards up to 1.2 Gbit/s of UDP, 100 000 to 125 000 datagrams per
-  second each way: each direction runs on one thread, and the agent's fills a vCPU.
-  That is most of what WireGuard carries, and all that phantun does.
+- With one lane, the agent's thread fills a vCPU at 1.7-2.4 Gbit/s, 170 000 to
+  215 000 datagrams per second; four lanes carry about what the direct link does
+  alone.
+  Over WireGuard and phantun, one lane carries as much as four.
+- WireGuard carries more under rustyproxy than alone: rustyproxy hands it runs of
+  datagrams as single GSO messages, where iperf3 sends one datagram per call.
 - A 1400-byte datagram takes 1428 bytes as an IP packet: more than WireGuard's
   default 1420-byte MTU, and with rustyproxy's 22 bytes, more than the 1428 of
   WireGuard over phantun too. The kernel then sends it as two fragments, and at

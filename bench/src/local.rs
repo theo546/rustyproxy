@@ -96,7 +96,7 @@ pub fn run(binary: &Path, o: &Options) -> io::Result<()> {
         secs,
         threads,
     };
-    let cases: [(&str, bool, Options); 7] = [
+    let cases: [(&str, bool, Options); 8] = [
         ("tcp bulk, 1 connection", false, case(1, 1 << 16, 0, 1)),
         ("tcp bulk, 8 connections", false, case(8, 1 << 16, 0, 1)),
         ("tcp 200 players, 20 msg/s", false, case(200, 100, 20, 1)),
@@ -104,6 +104,7 @@ pub fn run(binary: &Path, o: &Options) -> io::Result<()> {
         ("udp 500 players, 66 pkt/s", true, case(500, 300, 66, 4)),
         ("udp 2000 players, 30 pkt/s", true, case(2000, 100, 30, 4)),
         ("udp bulk, 1 flow", true, case(1, 1200, 0, 1)),
+        ("udp bulk, 8 flows", true, case(8, 1200, 0, 8)),
     ];
     // Warm-up and drain cost next to nothing, so CPU time is spread over the
     // measured seconds only.
