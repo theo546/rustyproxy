@@ -388,7 +388,7 @@ boot.kernel.sysctl = {
 ## Development
 
 ```sh
-nix develop          # or any Rust >= 1.88
+nix develop          # or any Rust >= 1.92
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

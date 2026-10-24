@@ -188,8 +188,6 @@ impl Ring {
             // SAFETY: the array has `sq_entries` slots.
             unsafe { array.add(i as usize).write(i) };
         }
-        // SAFETY: plain C structs, for which all-zero is valid.
-        let send = || unsafe { std::mem::zeroed::<Send>() };
         Ok(Self {
             // SAFETY: as above.
             sq_tail: unsafe { rings.at(sq.tail.into()) },
@@ -204,7 +202,9 @@ impl Ring {
             tail: 0,
             queued: 0,
             entries: params.sq_entries,
-            sends: (0..params.sq_entries).map(|_| send()).collect(),
+            // Zeroed by the allocator, so that the slots no send used take no memory.
+            // SAFETY: plain C structs, for which all-zero is valid.
+            sends: unsafe { Box::new_zeroed_slice(params.sq_entries as usize).assume_init() },
             fd,
             _rings: rings,
             sqes,

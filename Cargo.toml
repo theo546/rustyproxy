@@ -2,7 +2,7 @@
 name = "rustyproxy"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.92"
 description = "TCP/UDP game proxy: a public edge forwards traffic to private agents over WireGuard links"
 license = "AGPL-3.0-only"
 publish = false
