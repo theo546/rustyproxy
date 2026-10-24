@@ -512,6 +512,57 @@ fn udp_keeps_the_order_of_each_flow() {
     }
 }
 
+/// Whether this kernel lets processes set io_uring up as the agent does, with
+/// `IORING_SETUP_SUBMIT_ALL`. On a thread of its own: the kernel tears a closed ring
+/// down later, and interrupts its creator's system calls to tell it.
+fn io_uring_allowed() -> bool {
+    let probe = || {
+        // The kernel's io_uring_params, flags third.
+        let mut params = [0u32; 30];
+        params[2] = 1 << 7;
+        // SAFETY: `params` is as large as the kernel's struct.
+        let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, params.as_mut_ptr()) };
+        // SAFETY: closes the ring just created, if any.
+        fd >= 0 && unsafe { libc::close(fd as i32) } == 0
+    };
+    thread::spawn(probe).join().unwrap()
+}
+
+#[test]
+fn udp_with_and_without_io_uring() {
+    // Players send a datagram at a time, which the agent sends and receives through
+    // io_uring when it can; a burst makes a busy flow, which takes many at once.
+    for io_uring in [true, false] {
+        let backend = udp_echo("127.0.0.1");
+        let listen = free_port("127.0.0.1");
+        let edge = format!(r#"[{{"id":"game","protocol":"udp","listen":["{listen}"]}}]"#);
+        let agent = format!(
+            r#""udp_io_uring":{io_uring},"services":[
+                {{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#
+        );
+        let setup = setup_with("127.0.0.1", &edge, &agent);
+        if io_uring && io_uring_allowed() {
+            setup.agent.wait_for("io_uring in use");
+        }
+        let players = [(); 8].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
+        for (n, player) in players.iter().enumerate() {
+            let payload = vec![n as u8; 100 + n];
+            assert_eq!(udp_exchange(player, listen, &payload), payload);
+        }
+        let burst: Vec<_> = (0..100u8).map(|i| vec![i; 500]).collect();
+        let client = &players[0];
+        for datagram in &burst {
+            client.send_to(datagram, listen).unwrap();
+        }
+        client.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut buf = [0; 1000];
+        for datagram in &burst {
+            let n = client.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], datagram);
+        }
+    }
+}
+
 #[test]
 fn udp_fails_over_to_next_priority() {
     let (high, low) = (udp_echo("127.0.0.1"), udp_port_echo());

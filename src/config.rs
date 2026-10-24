@@ -86,6 +86,9 @@ pub struct Agent {
     pub udp_max_flows: usize,
     /// UDP workers, one per CPU by default.
     pub udp_threads: Option<NonZeroUsize>,
+    /// io_uring for UDP upstream sockets, when the kernel allows it.
+    #[serde(default = "yes")]
+    pub udp_io_uring: bool,
     pub services: Vec<AgentService>,
 }
 
@@ -134,6 +137,10 @@ const fn default_udp_max_flows() -> usize {
 
 const fn default_lanes() -> NonZeroUsize {
     NonZeroUsize::MIN
+}
+
+const fn yes() -> bool {
+    true
 }
 
 pub fn load(path: &Path) -> Result<Config, String> {

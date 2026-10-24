@@ -7,6 +7,8 @@ use crate::config::{ProxyVersion, Transport};
 use crate::proto::to_v6;
 
 const SIGNATURE: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
+/// The longest v2 header: IPv6 addresses, and no TLVs.
+pub const V2_MAX_LEN: usize = 52;
 
 /// `client` and `local` share an address family, as [`crate::proto::Header`] guarantees.
 pub fn header(
@@ -32,7 +34,7 @@ pub fn header(
                 Transport::Tcp => 0x01,
                 Transport::Udp => 0x02,
             };
-            let mut out = Vec::with_capacity(52);
+            let mut out = Vec::with_capacity(V2_MAX_LEN);
             out.extend_from_slice(&SIGNATURE);
             out.push(0x21);
             if let (IpAddr::V4(src), IpAddr::V4(dst)) = (client.ip(), local.ip()) {
@@ -107,7 +109,7 @@ mod tests {
             "[2001:db8::1]:25565".parse().unwrap(),
             Transport::Tcp,
         );
-        assert_eq!(header.len(), 16 + 36);
+        assert_eq!(header.len(), V2_MAX_LEN);
         assert_eq!(&header[12..16], &[0x21, 0x21, 0, 36]);
         assert_eq!(
             header[16..32],

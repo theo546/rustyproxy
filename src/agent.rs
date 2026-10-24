@@ -11,11 +11,11 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io;
-use std::mem::swap;
+use std::mem::{swap, take};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::num::NonZeroUsize;
 use std::ops::{Deref, Range};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ use crate::minecraft;
 use crate::net::{self, PREFACE_TIMEOUT, Spoof};
 use crate::proto::{self, Header, PREFIX_LEN};
 use crate::udp::{BATCH, Epoll, Packer, RecvBatch, SendBatch, SendBuf};
+use crate::uring::{Ring, Sends};
 use crate::{proxy_protocol, splice};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,6 +37,11 @@ const COOLDOWN_MS: u64 = 10_000;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// How often a UDP worker checks how busy it was.
 const SHED_INTERVAL: Duration = Duration::from_millis(100);
+/// Entries of a worker's io_uring: a batch of sends from the edges can fill it.
+const RING_ENTRIES: u32 = 1024;
+/// Datagrams both ways since the last check, beyond which a flow is busy: it is
+/// read with `recvmmsg`, which takes all it has at once.
+const BUSY_FLOW: u32 = 64;
 const STATS_INTERVAL: Duration = Duration::from_secs(60);
 
 /// What a configuration turns into.
@@ -151,6 +157,7 @@ fn now_ms() -> u64 {
 pub struct Handle {
     tunnel: SocketAddr,
     udp_threads: Option<NonZeroUsize>,
+    udp_io_uring: bool,
     current: Arc<Current>,
 }
 
@@ -168,17 +175,32 @@ pub fn start(config: &config::Agent) -> io::Result<Handle> {
         .iter()
         .map(|_| Mailbox::new())
         .collect::<io::Result<_>>()?;
+    // Not everywhere: Docker's default seccomp profile, for one, forbids io_uring.
+    let rings = config
+        .udp_io_uring
+        .then(|| (0..workers).map(|_| Ring::new(RING_ENTRIES)).collect());
+    let (mut rings, no_ring) = match rings {
+        Some(Ok(rings)) => (rings, None),
+        Some(Err(e)) => (Vec::new(), Some(e)),
+        None => (Vec::new(), None),
+    };
     for (index, tunnel) in tunnels.into_iter().enumerate() {
-        let (current, mailboxes) = (current.clone(), mailboxes.clone());
+        let (current, mailboxes, ring) = (current.clone(), mailboxes.clone(), rings.pop());
         crate::spawn_thread(&format!("udp-{index}"), move || {
-            Worker::new(index, tunnel, mailboxes)?.run(&current)
+            Worker::new(index, tunnel, mailboxes, ring)?.run(&current)
         })?;
     }
     tokio::spawn(log_stats(current.clone()));
     info!("tunnel listening on {}", config.tunnel);
+    if let Some(e) = no_ring {
+        info!("udp: no io_uring ({e}), one system call per upstream socket");
+    } else if config.udp_io_uring {
+        debug!("udp: io_uring in use");
+    }
     Ok(Handle {
         tunnel: config.tunnel,
         udp_threads: config.udp_threads,
+        udp_io_uring: config.udp_io_uring,
         current,
     })
 }
@@ -191,6 +213,9 @@ impl Handle {
         }
         if config.udp_threads != self.udp_threads {
             warn!("reload: udp_threads only changes on restart");
+        }
+        if config.udp_io_uring != self.udp_io_uring {
+            warn!("reload: udp_io_uring only changes on restart");
         }
         match Agent::new(config, Some(&crate::snapshot(&self.current))) {
             Ok(agent) => {
@@ -475,6 +500,9 @@ struct Flows {
     /// Flows of other workers' lanes gone since last handed over: their home, key
     /// and last record.
     closed: Vec<(usize, FlowKey, u32)>,
+    /// Past `udp_max_flows`, for flows to be evicted once the sends in flight
+    /// complete: their sockets must stay open until then.
+    full: bool,
 }
 
 impl Flows {
@@ -485,6 +513,7 @@ impl Flows {
             slots: Vec::new(),
             free: Vec::new(),
             closed: Vec::new(),
+            full: false,
         }
     }
 
@@ -510,9 +539,7 @@ impl Flows {
             .values()
             .map(|service| service.stats.active.load(Relaxed))
             .sum();
-        if open > agent.udp_max_flows as u64 && !self.by_key.is_empty() {
-            self.evict();
-        }
+        self.full |= open > agent.udp_max_flows as u64 && !self.by_key.is_empty();
         self.insert(epoll, flow)
     }
 
@@ -550,21 +577,22 @@ impl Flows {
         &mut self,
         agent: &Agent,
         epoll: &Epoll,
-        sends: &mut SendBuf,
+        io: &mut Io,
         home: usize,
         records: &mut [(FlowKey, u32, Range<usize>)],
         data: &[u8],
     ) {
         let now = now_ms();
         // Edges mix the datagrams of all their clients: grouped by flow, each goes
-        // upstream with as few `sendmmsg` as possible, still in the order received.
+        // upstream with as few system calls as possible, still in the order received.
         records.sort_unstable_by_key(|(key, _, range)| (*key, range.start));
-        let mut out = sends.batch();
+        let mut out = io.sends.batch();
+        let mut singles = io.ring.as_mut().map(Ring::sends);
         let mut run: Option<Run> = None;
         for (key, seq, range) in &*records {
             if run.as_ref().is_none_or(|run| run.key != *key) || out.is_full() {
                 if let Some(run) = run.take() {
-                    run.send(&mut out, self);
+                    run.send(&mut out, singles.as_mut(), self);
                 }
                 let slot = self.lookup(agent, epoll, *key, home, now);
                 run = Some(Run {
@@ -572,6 +600,7 @@ impl Flows {
                     home,
                     seq: *seq,
                     slot,
+                    first: None,
                     count: 0,
                     bytes: 0,
                 });
@@ -579,15 +608,26 @@ impl Flows {
             if let Some(run) = &mut run {
                 run.seq = *seq;
                 if run.slot.is_some() {
-                    let payload = &data[range.clone()];
-                    out.push(payload, None);
-                    run.count += 1;
-                    run.bytes += payload.len() as u64;
+                    run.push(&mut out, &data[range.clone()]);
                 }
             }
         }
         if let Some(run) = run {
-            run.send(&mut out, self);
+            run.send(&mut out, singles.as_mut(), self);
+        }
+        if let Some(singles) = singles {
+            singles.finish(|slot, e| {
+                if refused(&e)
+                    && let Some(Some(flow)) = self.slots.get(slot as usize)
+                {
+                    flow.upstream.failed(&e);
+                    self.close(slot as usize);
+                }
+            });
+        }
+        if self.full {
+            self.full = false;
+            self.evict();
         }
     }
 
@@ -620,6 +660,7 @@ impl Flows {
             slots,
             free,
             closed,
+            ..
         } = self;
         by_key.retain(|_, slot| {
             let Some(flow) = slots[*slot].take_if(|flow| !keep(flow)) else {
@@ -665,22 +706,38 @@ impl Flows {
     }
 }
 
-/// Consecutive records of one flow, sent with one `sendmmsg`.
-struct Run {
+/// Consecutive records of one flow. Several go with one `sendmmsg`; a single one,
+/// as players send, along with those of other flows through io_uring.
+struct Run<'a> {
     key: FlowKey,
     home: usize,
     /// Number of the last record.
     seq: u32,
     slot: Option<usize>,
+    /// The first payload, queued with the second.
+    first: Option<&'a [u8]>,
     count: u32,
     bytes: u64,
 }
 
-impl Run {
+impl<'a> Run<'a> {
+    fn push(&mut self, out: &mut SendBatch<'a>, payload: &'a [u8]) {
+        match self.first {
+            None => self.first = Some(payload),
+            Some(first) if self.count == 1 => out.push(first, None),
+            Some(_) => {}
+        }
+        if self.count > 0 {
+            out.push(payload, None);
+        }
+        self.count += 1;
+        self.bytes += payload.len() as u64;
+    }
+
     /// A pending ICMP error of a vanished upstream is reported to whichever call comes
     /// first, sending or receiving; either way, the client's next datagram opens a
     /// flow to another upstream.
-    fn send(self, out: &mut SendBatch<'_>, flows: &mut Flows) {
+    fn send(self, out: &mut SendBatch<'a>, singles: Option<&mut Sends<'a>>, flows: &mut Flows) {
         let Some(slot) = self.slot else {
             flows.gone(self.home, self.key, self.seq);
             return;
@@ -691,18 +748,35 @@ impl Run {
         flow.seq = self.seq;
         flow.recent += self.count;
         flow.stats.traffic[0].fetch_add(self.bytes, Relaxed);
-        if let Some(e) = out.flush(flow.socket.as_raw_fd(), &flow.prefix)
-            && matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::HostUnreachable
-                    | io::ErrorKind::NetworkUnreachable
-            )
+        let fd = flow.socket.as_raw_fd();
+        let error = match (self.first, singles) {
+            (Some(payload), Some(singles)) if self.count == 1 => {
+                singles.push(fd, &flow.prefix, payload, slot as u64);
+                None
+            }
+            (Some(payload), None) if self.count == 1 => {
+                out.push(payload, None);
+                out.flush(fd, &flow.prefix)
+            }
+            _ => out.flush(fd, &flow.prefix),
+        };
+        if let Some(e) = error
+            && refused(&e)
         {
             flow.upstream.failed(&e);
             flows.close(slot);
         }
     }
+}
+
+/// Whether a send failed for want of an upstream.
+fn refused(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+    )
 }
 
 /// The flows a worker gave away, and to whom: their later records follow them, each
@@ -884,6 +958,13 @@ impl Mailbox {
     }
 }
 
+/// What a worker uses its upstream sockets with.
+struct Io {
+    sends: SendBuf,
+    /// When the kernel allows it.
+    ring: Option<Ring>,
+}
+
 /// Epoll tokens of a worker's tunnel socket and mailbox; flows have their slot.
 const TUNNEL: u64 = u64::MAX;
 const MAILBOX: u64 = u64::MAX - 1;
@@ -895,8 +976,12 @@ struct Worker {
     tunnel: UdpSocket,
     flows: Flows,
     batch: RecvBatch,
-    sends: SendBuf,
+    io: Io,
     packer: Packer,
+    /// Flows whose sockets epoll found readable in its last round, and those of them
+    /// read through io_uring, with their sockets.
+    ready: Vec<usize>,
+    through_ring: (Vec<usize>, Vec<RawFd>),
     /// The records of a batch from the edges for flows kept here, with the range of
     /// their payload in the batch.
     records: Vec<(FlowKey, u32, Range<usize>)>,
@@ -909,14 +994,24 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(index: usize, tunnel: UdpSocket, mailboxes: Arc<[Mailbox]>) -> io::Result<Self> {
+    fn new(
+        index: usize,
+        tunnel: UdpSocket,
+        mailboxes: Arc<[Mailbox]>,
+        ring: Option<Ring>,
+    ) -> io::Result<Self> {
         Ok(Self {
             index,
             packer: Packer::new(tunnel.local_addr()?.is_ipv6()),
             tunnel,
             flows: Flows::new(index),
             batch: RecvBatch::new(),
-            sends: SendBuf::new(),
+            io: Io {
+                sends: SendBuf::new(),
+                ring,
+            },
+            ready: Vec::new(),
+            through_ring: (Vec::new(), Vec::new()),
             records: Vec::new(),
             given: Given::default(),
             outgoing: mailboxes.iter().map(|_| Parcel::default()).collect(),
@@ -936,14 +1031,17 @@ impl Worker {
         let (mut window, mut busy) = (Instant::now(), Duration::ZERO);
         loop {
             let (mut agent, mut woke) = (None, None);
-            epoll.drain(Some(SWEEP_INTERVAL), |token| {
+            epoll.drain(Some(SWEEP_INTERVAL), |tokens| {
                 woke.get_or_insert_with(Instant::now);
                 let agent = agent.get_or_insert_with(|| crate::snapshot(current));
-                match token {
-                    TUNNEL => self.on_edges(agent, &epoll),
-                    MAILBOX => self.on_mailbox(agent, &epoll),
-                    slot => self.on_upstream(slot as usize),
+                for &token in tokens {
+                    match token {
+                        TUNNEL => self.on_edges(agent, &epoll),
+                        MAILBOX => self.on_mailbox(agent, &epoll),
+                        slot => self.ready.push(slot as usize),
+                    }
                 }
+                self.on_upstreams();
             })?;
             let now = Instant::now();
             if now - window >= SHED_INTERVAL {
@@ -1001,7 +1099,7 @@ impl Worker {
         self.post();
         let (records, data) = (&mut self.records, self.batch.buffer());
         self.flows
-            .forward(agent, epoll, &mut self.sends, self.index, records, data);
+            .forward(agent, epoll, &mut self.io, self.index, records, data);
     }
 
     /// Packs the replies other workers handed over, takes over the flows they gave
@@ -1026,50 +1124,96 @@ impl Worker {
             }
             let (records, data) = (&mut parcel.requests, &parcel.data);
             self.flows
-                .forward(agent, epoll, &mut self.sends, parcel.from, records, data);
+                .forward(agent, epoll, &mut self.io, parcel.from, records, data);
             parcel.clear();
         }
     }
 
-    /// Packs an upstream's replies for the edge, each prefixed with its flow's header,
-    /// until none are left: the requests they answer were already paid for, and
-    /// replies left waiting overflow while the thread forwards ever more requests.
-    fn on_upstream(&mut self, slot: usize) {
-        // A flow closed in the meantime took its socket, and its events, with it.
-        let Some(Some(flow)) = self.flows.slots.get_mut(slot) else {
-            return;
-        };
-        loop {
-            match self.batch.recv(flow.socket.as_raw_fd()) {
-                Ok(n) => {
-                    let echo = &flow.echo[..flow.echo_len];
-                    let mut bytes = 0;
-                    for datagram in (0..n).flat_map(|i| self.batch.datagrams(i)) {
-                        if flow.home == self.index {
-                            let tunnel = self.tunnel.as_raw_fd();
-                            self.packer.push(tunnel, flow.key.0, echo, datagram);
-                        } else {
-                            self.outgoing[flow.home].reply(flow.key.0, echo, datagram);
-                        }
-                        flow.recent += 1;
-                        bytes += datagram.len() as u64;
-                    }
-                    flow.stats.traffic[1].fetch_add(bytes, Relaxed);
-                    flow.last_reply = now_ms();
-                    flow.upstream.succeeded();
-                    if n < BATCH {
-                        return;
+    /// Packs the replies of the flows found readable, each prefixed with its flow's
+    /// header, until none are left: the requests they answer were already paid for,
+    /// and replies left waiting overflow while the thread forwards ever more requests.
+    /// Through io_uring, a datagram from each flow with a single system call, then
+    /// another from those that had one: the flows that still had one are behind and,
+    /// like busy flows and every flow without io_uring, are emptied with `recvmmsg`,
+    /// which takes many at once.
+    fn on_upstreams(&mut self) {
+        let mut ready = take(&mut self.ready);
+        if self.io.ring.is_some() {
+            let (mut slots, mut fds) = take(&mut self.through_ring);
+            slots.clear();
+            fds.clear();
+            ready.retain(|&slot| match self.flows.slots.get(slot) {
+                Some(Some(flow)) if flow.recent <= BUSY_FLOW => {
+                    slots.push(slot);
+                    fds.push(flow.socket.as_raw_fd());
+                    false
+                }
+                _ => true,
+            });
+            for _ in 0..2 {
+                if let Some(ring) = &mut self.io.ring {
+                    self.batch.recv_each(ring, &fds);
+                }
+                let mut kept = 0;
+                for k in 0..slots.len() {
+                    let result = self.batch.result(k);
+                    if self.replied(slots[k], result.map(|_| k..k + 1)) {
+                        (slots[kept], fds[kept]) = (slots[k], fds[k]);
+                        kept += 1;
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
-                Err(e) => {
-                    // Typically ECONNREFUSED: the next datagram from the client fails over.
-                    flow.upstream.failed(&e);
-                    self.flows.close(slot);
-                    return;
+                slots.truncate(kept);
+                fds.truncate(kept);
+            }
+            ready.extend_from_slice(&slots);
+            self.through_ring = (slots, fds);
+        }
+        for &slot in &ready {
+            // A flow closed in the meantime took its socket, and its events, with it.
+            while let Some(Some(flow)) = self.flows.slots.get(slot) {
+                let n = self.batch.recv(flow.socket.as_raw_fd());
+                let full = n.as_ref().is_ok_and(|&n| n == BATCH);
+                if !self.replied(slot, n.map(|n| 0..n)) || !full {
+                    break;
                 }
             }
         }
+        ready.clear();
+        self.ready = ready;
+    }
+
+    /// Packs the replies of the flow in `slot` that the batch's `messages` hold, or
+    /// closes it on an error other than a lack of them. Returns whether it got any.
+    fn replied(&mut self, slot: usize, messages: io::Result<Range<usize>>) -> bool {
+        let Some(Some(flow)) = self.flows.slots.get_mut(slot) else {
+            return false;
+        };
+        let messages = match messages {
+            Ok(messages) => messages,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+            Err(e) => {
+                // Typically ECONNREFUSED: the next datagram from the client fails over.
+                flow.upstream.failed(&e);
+                self.flows.close(slot);
+                return false;
+            }
+        };
+        let echo = &flow.echo[..flow.echo_len];
+        let mut bytes = 0;
+        for datagram in messages.flat_map(|i| self.batch.datagrams(i)) {
+            if flow.home == self.index {
+                let tunnel = self.tunnel.as_raw_fd();
+                self.packer.push(tunnel, flow.key.0, echo, datagram);
+            } else {
+                self.outgoing[flow.home].reply(flow.key.0, echo, datagram);
+            }
+            flow.recent += 1;
+            bytes += datagram.len() as u64;
+        }
+        flow.stats.traffic[1].fetch_add(bytes, Relaxed);
+        flow.last_reply = now_ms();
+        flow.upstream.succeeded();
+        true
     }
 
     /// Gives flows of its own lanes away until its load would be back to half, each

@@ -27,6 +27,7 @@ use libc::recvmmsg;
 
 #[cfg(miri)]
 use self::kernel::{recvmmsg, sendmmsg};
+use crate::uring::{Ring, Sqe};
 use crate::{net, proto};
 
 /// Under Miri, which cannot make system calls, a stand-in kernel.
@@ -90,12 +91,17 @@ impl Epoll {
         unsafe { libc::epoll_ctl(self.0.as_raw_fd(), libc::EPOLL_CTL_DEL, fd, ptr::null_mut()) };
     }
 
-    /// Calls `ready` with the token of every ready descriptor: waits for the first
+    /// Calls `ready` with the tokens of the ready descriptors: waits for the first
     /// ones, up to `timeout` if any, then only picks up what became ready meanwhile,
     /// for a few rounds. Under load this lets more datagrams share one packing pass,
     /// without ever waiting for them.
-    pub fn drain(&self, timeout: Option<Duration>, mut ready: impl FnMut(u64)) -> io::Result<()> {
+    pub fn drain(
+        &self,
+        timeout: Option<Duration>,
+        mut ready: impl FnMut(&[u64]),
+    ) -> io::Result<()> {
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; EVENTS];
+        let mut tokens = [0; EVENTS];
         let mut timeout = timeout.map_or(-1, |timeout| timeout.as_millis() as c_int);
         for _ in 0..DRAIN_ROUNDS {
             // SAFETY: `events` has room for the advertised number of entries.
@@ -109,7 +115,12 @@ impl Epoll {
             };
             match usize::try_from(n) {
                 Ok(0) => break,
-                Ok(n) => events[..n].iter().for_each(|event| ready(event.u64)),
+                Ok(n) => {
+                    for (token, event) in tokens.iter_mut().zip(&events[..n]) {
+                        *token = event.u64;
+                    }
+                    ready(&tokens[..n]);
+                }
                 Err(_) => {
                     let error = io::Error::last_os_error();
                     if error.kind() == io::ErrorKind::Interrupted {
@@ -132,6 +143,8 @@ pub struct RecvBatch {
     controls: Vec<Control>,
     /// Messages filled by the last call.
     filled: usize,
+    /// What [`Self::recv_each`] got for each message: its length, or an error.
+    results: Vec<i32>,
 }
 
 impl RecvBatch {
@@ -143,6 +156,7 @@ impl RecvBatch {
             names: zeroed_vec(BATCH),
             controls: zeroed_vec(BATCH),
             filled: BATCH,
+            results: vec![0; BATCH],
         };
         let (data, iovs) = (batch.data.as_mut_ptr(), batch.iovs.as_mut_ptr());
         let (names, controls) = (batch.names.as_mut_ptr(), batch.controls.as_mut_ptr());
@@ -163,12 +177,17 @@ impl RecvBatch {
         batch
     }
 
-    /// Receives up to [`BATCH`] datagrams, without waiting.
-    pub fn recv(&mut self, fd: RawFd) -> io::Result<usize> {
+    /// Readies the messages the last call filled for another.
+    fn reset(&mut self) {
         for msg in &mut self.msgs[..self.filled] {
             msg.msg_hdr.msg_namelen = size_of::<libc::sockaddr_in6>() as _;
             msg.msg_hdr.msg_controllen = CONTROL as _;
         }
+    }
+
+    /// Receives up to [`BATCH`] datagrams, without waiting.
+    pub fn recv(&mut self, fd: RawFd) -> io::Result<usize> {
+        self.reset();
         // SAFETY: every header points at live buffers of the advertised sizes.
         let n = unsafe {
             recvmmsg(
@@ -181,6 +200,31 @@ impl RecvBatch {
         };
         self.filled = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
         Ok(self.filled)
+    }
+
+    /// Receives a message on each of up to [`BATCH`] sockets, message `k` on `fds[k]`,
+    /// all with a single system call; [`Self::result`] tells how each went.
+    pub fn recv_each(&mut self, ring: &mut Ring, fds: &[RawFd]) {
+        let fds = &fds[..fds.len().min(BATCH)];
+        self.reset();
+        let msgs = self.msgs.as_mut_ptr();
+        for (k, &fd) in fds.iter().enumerate() {
+            // SAFETY: `k` is within the batch, whose buffers the message points at; the
+            // ring is done with them when `complete` returns, below.
+            unsafe { ring.push(Sqe::recvmsg(fd, &raw mut (*msgs.add(k)).msg_hdr, k as u64)) };
+        }
+        let results = &mut self.results;
+        ring.complete(|k, res| results[k as usize] = res);
+        for (msg, &res) in self.msgs.iter_mut().zip(&self.results[..fds.len()]) {
+            msg.msg_len = res.max(0) as _;
+        }
+        self.filled = fds.len();
+    }
+
+    /// The length of message `k` received by [`Self::recv_each`], or its error.
+    pub fn result(&self, k: usize) -> io::Result<usize> {
+        let res = self.results[k];
+        usize::try_from(res).map_err(|_| io::Error::from_raw_os_error(-res))
     }
 
     /// What message `i` holds: one datagram, or several coalesced by GRO.
@@ -799,6 +843,54 @@ mod tests {
             "{messages} messages: not coalesced"
         );
         assert_eq!(records, payloads);
+    }
+
+    /// A datagram from each of several sockets with one call: one at a time from
+    /// a busy socket, a run that GRO coalesced split again, and nothing from an idle
+    /// socket.
+    #[test]
+    #[cfg_attr(miri, ignore = "real sockets")]
+    fn receives_from_many_sockets() {
+        let Ok(mut ring) = Ring::new(64) else {
+            return eprintln!("no io_uring here");
+        };
+        let [busy, idle] = [(); 2].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
+        let coalescing = net::udp_group("127.0.0.1:0".parse().unwrap(), 1, false)
+            .unwrap()
+            .remove(0);
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for datagram in [&b"one"[..], b"two"] {
+            client
+                .send_to(datagram, busy.local_addr().unwrap())
+                .unwrap();
+        }
+        let run: Vec<_> = (0..3u8).map(|i| vec![i; 500]).collect();
+        let mut sends = SendBuf::new();
+        let mut out = sends.batch();
+        let to = coalescing.local_addr().unwrap();
+        for payload in &run {
+            let dest = Dest {
+                addr: to,
+                source: None,
+                v6: false,
+            };
+            out.push(payload, Some(dest));
+        }
+        assert!(out.flush(client.as_raw_fd(), &[]).is_none());
+
+        let mut batch = RecvBatch::new();
+        let fds = [&busy, &idle, &coalescing].map(AsRawFd::as_raw_fd);
+        batch.recv_each(&mut ring, &fds);
+        assert_eq!(batch.result(0).unwrap(), 3);
+        assert_eq!(batch.data(0), b"one");
+        assert_eq!(
+            batch.result(1).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(batch.result(2).unwrap(), 1500);
+        assert!(batch.datagrams(2).eq(&run));
+        batch.recv_each(&mut ring, &fds[..1]);
+        assert_eq!(batch.data(0), b"two");
     }
 
     /// Small records to one agent, large ones to another: each gets its own

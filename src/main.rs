@@ -10,6 +10,7 @@ mod proto;
 mod proxy_protocol;
 mod splice;
 mod udp;
+mod uring;
 
 use std::io;
 use std::mem::MaybeUninit;

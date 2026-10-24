@@ -318,15 +318,17 @@ impl ToAgents {
         loop {
             // Taken after the wait, so that it knows the listeners that woke it up.
             let mut edge = None;
-            epoll.drain(None, |token| {
+            epoll.drain(None, |tokens| {
                 let edge = edge.get_or_insert_with(|| crate::snapshot(current));
-                if let (TUNNEL, Some(replies)) = (token, &mut replies) {
-                    // What clients sent so far leaves first: a batch of replies takes
-                    // a while to send.
-                    self.packer.flush(self.tunnel.as_raw_fd());
-                    replies.on_agents(edge);
-                } else if let Some(Some(listener)) = edge.udp.get(token as usize) {
-                    self.on_clients(listener, token as u16);
+                for &token in tokens {
+                    if let (TUNNEL, Some(replies)) = (token, &mut replies) {
+                        // What clients sent so far leaves first: a batch of replies
+                        // takes a while to send.
+                        self.packer.flush(self.tunnel.as_raw_fd());
+                        replies.on_agents(edge);
+                    } else if let Some(Some(listener)) = edge.udp.get(token as usize) {
+                        self.on_clients(listener, token as u16);
+                    }
                 }
             })?;
             self.packer.flush(self.tunnel.as_raw_fd());

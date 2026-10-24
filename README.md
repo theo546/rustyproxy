@@ -49,7 +49,9 @@ carrying the service, the client address and the address the client reached:
   more. All of them batch with `recvmmsg`/`sendmmsg`, send runs of datagrams of one
   size to one destination as a single UDP GSO message, and get runs the kernel
   coalesced (GRO): the network stack is crossed once per run rather than once per
-  datagram.
+  datagram. Players' datagrams are mostly alone in their flow's socket: through
+  io_uring, the agent sends and receives those of all its flows with one system call
+  rather than one each.
 
 An agent trusts whatever reaches its tunnel address: anyone able to send it traffic
 can reach its upstreams, with any client address. Bind it to the WireGuard address
@@ -145,6 +147,7 @@ on hosts with several addresses.
 | `udp_timeout_secs` | Idle time after which a UDP flow is closed. Default 60. |
 | `udp_max_flows` | Open UDP flows at most, all services and threads together, default 16384. Beyond, the thread that needs room closes the half of its flows quiet the longest, which spares players: they send all the time. |
 | `udp_threads` | UDP threads, one per CPU by default. Each edge lane has one, which hands flows over to the others when busy. Changes on restart. |
+| `udp_io_uring` | io_uring for UDP upstream sockets, `true` by default. Needs Linux 5.18; where io_uring is unavailable, such as under Docker's default seccomp profile, the agent says so at start and makes one system call per socket. Changes on restart. |
 | `services[].protocol` | `tcp`, `udp` or `minecraft`. |
 | `services[].upstreams` | For `tcp` and `udp`. |
 | `services[].hosts` | For `minecraft`: upstreams by hostname, case-insensitive. `"*"` catches every other hostname, including players connecting by IP address. |
@@ -236,6 +239,8 @@ would stay the old one. The image holds only the static binary. On the host, set
 `net.ipv4.tcp_fastopen = 3` on agents and `net.core.[rw]mem_max` to at least 8 MiB,
 the tunnel's socket buffers. Transparent agents need the routing rules on the host;
 Docker's default `NET_RAW` capability covers the rest on Linux 5.17 or later.
+Docker's default seccomp profile forbids io_uring, which agents then go without;
+`--security-opt seccomp=unconfined` lets them use it.
 
 ## Transparent upstreams
 
@@ -388,8 +393,9 @@ MIRIFLAGS=-Zmiri-tree-borrows nix develop .#miri -c cargo miri test --bin rustyp
 ```
 
 Dependencies: `tokio` (TCP and timers), `socket2` (socket options; also used by
-tokio), `libc` (`splice`, `recvmmsg`, `sendmmsg`, `epoll`, `sigwait`), `serde` and
-`serde_json` (configuration). With their own dependencies that makes 16 crates
+tokio), `libc` (`splice`, `recvmmsg`, `sendmmsg`, `epoll`, io_uring's system calls,
+`sigwait`), `serde` and `serde_json` (configuration). The io_uring used is small
+enough to be written here, in `src/uring.rs`, rather than taken from a crate. With their own dependencies that makes 16 crates
 built on Linux, 5 of them only at build time for serde's derive.
 
 ## License
