@@ -741,11 +741,24 @@ fn one_lane_edge(tunnel: SocketAddr, listen: SocketAddr) -> String {
     )
 }
 
+/// Whether the clients and the edge have CPUs besides the agent's, pinned to one:
+/// sharing it, they never keep its thread busy enough to hand flows over.
+fn spare_cpu() -> bool {
+    let cpus = thread::available_parallelism().map_or(1, usize::from);
+    if cpus < 2 {
+        eprintln!("skipped: needs 2 CPUs to load the agent's, has {cpus}");
+    }
+    cpus >= 2
+}
+
 #[test]
 fn udp_hands_flows_over_when_busy() {
     // On one CPU, clients sending as fast as they can keep busy the agent's thread
     // that the edge's single lane reaches: it gives some of their flows away to its
     // other threads, sockets and all, then takes them back once they close.
+    if !spare_cpu() {
+        return;
+    }
     let backend = udp_port_echo();
     let (listen, tunnel) = (free_port("127.0.0.1"), free_port("127.0.0.1"));
     let agent = format!(
@@ -803,6 +816,9 @@ fn udp_replies_handed_over_stay_bounded() {
     // An upstream answers the flows that the agent's busy thread gave away faster
     // than their new thread reads them: the replies go home in parcels of bounded
     // size, dropped once home is that far behind, and memory stays bounded.
+    if !spare_cpu() {
+        return;
+    }
     let backend = UdpSocket::bind("127.0.0.1:0").unwrap();
     let (listen, tunnel) = (free_port("127.0.0.1"), free_port("127.0.0.1"));
     let agent = format!(
