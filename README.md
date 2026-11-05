@@ -2,9 +2,9 @@
 
 TCP/UDP game proxy for exposing servers that live on private networks. An **edge**
 on a public machine accepts players and forwards their traffic to **agents** next
-to the game servers, over private links such as WireGuard (optionally carried by
-phantun). An agent picks an upstream server and, if asked, makes it see the
-player's real address.
+to the game servers, over private links such as WireGuard, carried as fake TCP
+where UDP fares badly. An agent picks an upstream server and, if asked, makes it
+see the player's real address.
 
 ```
 player ──► edge (public VPS) ══ WireGuard ══► agent (home server) ──► game server
@@ -36,9 +36,9 @@ carrying the service, the client address and the address the client reached:
   payload) and replies come back with the same header, telling the edge where to
   send them. The edge only accepts these from the agents' exact addresses. Records
   received together are packed into datagrams up to the path MTU, because WireGuard
-  and phantun pay per packet; nothing is ever delayed to fill a datagram. The agent
-  opens one upstream socket per client flow and closes it after `udp_timeout_secs`
-  of silence.
+  and the tunnels carrying it pay per packet; nothing is ever delayed to fill a
+  datagram. The agent opens one upstream socket per client flow and closes it after
+  `udp_timeout_secs` of silence.
 - **UDP threads**: the edge runs `udp_threads` lanes; the kernel spreads clients over
   them, and each has its own tunnel socket and a thread each way, or one for both
   on a single CPU, where it packs better. The agent hands each lane to one of its
@@ -109,7 +109,7 @@ address needs a restart.
 | `services[].listen` | Addresses (IP and port) to listen on. `[::]` also accepts IPv4 unless `net.ipv6.bindv6only` is set. |
 | `services[].agent` | Agent to forward to. Can be left out when there is only one. |
 | `services[].hosts` | For `minecraft`: agents by hostname, case-insensitive. Other hostnames go to `agent`. |
-| `udp_threads` | UDP lanes, 1 by default. A lane packs the datagrams of its own clients together: one sends the fewest packets, which WireGuard and phantun are charged for. More lanes raise the UDP ceiling over links that are not, see [Performance](#performance). Changes on restart. |
+| `udp_threads` | UDP lanes, 1 by default. A lane packs the datagrams of its own clients together: one sends the fewest packets, which WireGuard and fake TCP tunnels are charged for. More lanes raise the UDP ceiling over links that are not, see [Performance](#performance). Changes on restart. |
 | `xdp` | Network interfaces whose UDP datagrams to the listeners go through AF_XDP, none by default; each receive queue goes to lane `queue % udp_threads`. Needs `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, 4 MiB of locked memory per queue, and an MTU of at most 1778. Where it cannot, the edge says why and carries everything through the kernel. Datagrams taken that way cross neither nftables nor iptables. Changes on restart. |
 | `xdp_limits` | `{"per_address": 10, "per_port": 1000}`: new UDP flows a second taken through `xdp`, from one IPv4 address or IPv6 /64 and to one port, with bursts of twice as many; none by default. Datagrams of a new flow over either limit are dropped, and their count logged each minute. A flow counts from its first datagram, without waiting for a reply as conntrack does, and stays known until its lane, at 16384 flows, forgets the half quiet the longest. Changes on reload. |
 
@@ -330,90 +330,104 @@ handed over is copied once more. 2000 players at 30 datagrams per second take th
 agent a core rather than 0.6, and 8 flows as fast as possible 2.4-2.6 cores
 rather than 0.6.
 
-Between Hetzner VMs with shared vCPU (EPYC Genoa): the edge on one limited to 4, 2
-or 1 vCPU, the agent on a 4-vCPU one reached over WireGuard carried by phantun, and
-players simulated from a third one, each sending 66 datagrams of 300 bytes per
-second; hosts tuned as below. Latencies include the 26 ms of the round trip between
-the three.
+Between two Hetzner VMs with 4 shared vCPU (EPYC Genoa, Debian 13, Linux 6.12), in
+Nuremberg and Falkenstein, 2.9 ms apart: the edge on one, limited to 4 or 1 vCPU;
+the agent on the other, on 2 of its vCPU, the players simulated from the other 2,
+each sending 66 datagrams of 300 bytes per second; hosts tuned as below. Between
+them, the direct link, WireGuard alone, and WireGuard carried as fake TCP by
+phantun 0.8.1, [rustytun](https://gitea.theo546.cloud/docker/rustytun) and mimic
+0.7.0 (Debian's, with its kernel module), MTU 1428 over all three. At 1000 players,
+links taking turns, over six rounds through the kernel and three with `xdp` or over
+mimic:
 
-Through the kernel, with one lane:
+| Link | Edge on 4 vCPU | with `xdp` | Edge on 1 vCPU | with `xdp` |
+|---|---|---|---|---|
+| Direct | 0.003-2 % loss, p50 7.7-11.6 ms | 0.001-0.35 %, 7.9-9 ms | 0.013-0.28 %, 8.3-9.5 ms | 0.001-0.011 %, 7.8-7.9 ms |
+| WireGuard | 0.001-1.1 %, 8.9-21 ms | 0.003-0.6 %, 8.1-10.2 ms | 0.11-3.7 %, 22-37 ms | 0.002-0.022 %, 8.2-9.7 ms |
+| WireGuard over phantun | 0.003-7.6 %, 17-93 ms | 0.011-5.8 %, 22-38 ms | 21-46 %, 114-218 ms | 0.007-8.6 %, 29-55 ms |
+| WireGuard over rustytun | 0.006-1.3 %, 9.6-14 ms | 0.007-0.42 %, 9.9-11.7 ms | 0.005-1.8 %, 21-33 ms | 0.005-0.34 %, 9.4-10.6 ms |
+| WireGuard over mimic | 0.003-0.03 %, 9.4-14 ms | | 1.8-8.6 %, 32-46 ms | |
 
-| Players | Edge on 4 vCPU | 2 vCPU | 1 vCPU |
-|---|---|---|---|
-| 500 | < 0.1 % loss, p50 26.5 ms, p99 29-31 ms | < 0.1 % loss, p50 27 ms, p99 31-35 ms | < 0.1 % loss, p50 28 ms, p99 35-43 ms |
-| 1000 | < 0.1 % loss, p50 29-32 ms, p99 48-60 ms | < 0.4 % loss, p50 37-39 ms, p99 76-111 ms | 18-19 % loss, p50 124-129 ms |
-| 2000 | 37-41 % loss | 43-46 % loss | 61-64 % loss |
+mimic cannot run beside `xdp`: its own XDP program takes the edge's network card.
+The rounds drift together: in one of them, on 4 vCPU, every link lost 0.35-5.8 %.
+The CPU the edge's VM uses as a whole, its kernel and the tunnel included:
 
-With `xdp`:
+| Link | Edge on 4 vCPU | with `xdp` | Edge on 1 vCPU | with `xdp` |
+|---|---|---|---|---|
+| Direct | 0.67-1.01 core | 0.40-0.55 | 0.63-0.69 | 0.37-0.41 |
+| WireGuard | 1.22-1.54 | 0.87-1.15 | 0.77-0.80 | 0.54-0.58 |
+| WireGuard over phantun | 1.58-1.74 | 1.31-1.36 | 0.86-0.87 | 0.79-0.82 |
+| WireGuard over rustytun | 1.38-1.53 | 0.91-1.01 | 0.78-0.80 | 0.55-0.57 |
+| WireGuard over mimic | 1.43-1.59 | | 0.76-0.82 | |
 
-| Players | Edge on 4 vCPU | 2 vCPU | 1 vCPU |
-|---|---|---|---|
-| 500 | < 0.1 % loss, p50 26.5 ms, p99 29 ms | < 0.1 % loss, p50 27 ms, p99 32-35 ms | < 0.1 % loss, p50 27-28 ms, p99 33-34 ms |
-| 1000 | < 0.1 % loss, p50 29-29.5 ms, p99 37-41 ms | < 0.3 % loss, p50 30.5-31.5 ms, p99 41-69 ms | 0.06-0.6 % loss, p50 43-45 ms, p99 77-79 ms |
-| 2000 | 39 % loss | 35-37 % loss | 37-45 % loss |
+On 4 vCPU, rustyproxy itself takes 0.45-0.8 of a core on the edge, 0.25-0.45 with
+`xdp`, and 0.5-0.8 on the agent. On one vCPU, which the edge shares with the kernel
+and the tunnel, `xdp` is what lets 1000 players through: over rustytun, almost
+nothing is lost and the p50 stays within 3 ms of the direct link's, where phantun
+still loses up to 9 % and takes 21-47 ms more. phantun moves every packet through a
+TUN interface and a userspace process; rustytun and mimic rewrite headers in the
+kernel.
 
-TCP over the same link, edge on 4 vCPU: 760 Mbit/s up, 610-640 Mbit/s down.
-Directly or over WireGuard alone, 1000 players lose almost nothing, with a p50 of 27
-and 29-29.5 ms on 4 vCPU, 28-29 and 33-43 ms on 1, or 27-27.5 and 28 ms there with
-`xdp`.
-
-At 1000 players, rustyproxy takes half a core on the edge, 0.2-0.35 with `xdp`, and
-0.4-0.65 on the agent, about 7 % less than without io_uring. With `xdp`, the edge's
-VM as a whole, kernel and phantun included, uses 10-20 % less CPU over phantun,
-30-50 % less directly; on one vCPU, which the edge shares with phantun, that is what
-lets 1000 players through. From 2000 players on, every version loses about as much,
-directly too: the VMs' network drops the packets, not rustyproxy. `xdp` still cuts
-the p50 of what gets through by a quarter to a half.
+At 500 players, every link loses less than 0.2 % on 2 or 1 vCPU, with or without
+`xdp`, and up to 0.8 % on 4 in the first rounds of the series, at a p50 of 5.6-7.3
+ms over WireGuard, rustytun and mimic, 7.4-11 ms over phantun, and 7.4-7.8 ms
+directly, which WireGuard beats on these VMs for no reason found. At 2000, every link loses
+20-77 %, phantun the most: the agent's VM, which also runs the players and the echo,
+falls behind, and the VMs' network drops a tenth of what goes from it to the edge,
+before the edge sees it.
 
 `xdp_limits` looks up each datagram's flow, 27 ns on a Ryzen 9 5900X, as much as
 the lookup of its client's MAC address: 0.2 % of a core at 1000 players. A datagram
 of a new flow it refuses costs 57 ns. Its 16384 flows take a lane up to 2 MB.
 
-With `udp_threads: 4` on the edge, 1000 players lose 0.5-1.5 % with a p50 of 42-48
-ms on 4 vCPU, 0.2-0.5 % and 41-43 ms on 2: each lane only packs its own clients'
-datagrams together, so phantun gets more packets. Over links where packets cost
-little, more lanes raise the ceiling instead.
+With `udp_threads: 4` on the edge, 1000 players over phantun lose 25-26 % with a
+p50 of 160-183 ms on 4 vCPU, rather than 0.7-2.8 % and 33-55 ms with one lane:
+each lane only packs its own clients' datagrams together, so phantun gets more
+packets. Over rustytun, which costs little per packet, it changes nothing: 0-0.01 %
+lost either way.
 
 ### UDP through each link
 
-`iperf3 -c <IP> -p <PORT> -R -u -l 1400 -b 1000m -t 30 -P 5` sends 5 UDP flows of
+`iperf3 -c <IP> -p <PORT> -R -u -l 1200 -b 1000m -t 30 -P 5` sends 5 UDP flows of
 1 Gbit/s from the server to the client, 5 Gbit/s in all, here between the edge's
 VM, on 4 vCPU, and the agent's: client next to the edge, server next to the agent.
-Each link carries it alone, then with rustyproxy over it, with one lane and with
-four; the same with 1200-byte datagrams (`-l 1200`). What gets through:
+Each link carries it alone, then with rustyproxy over it. What gets through, and
+TCP through rustyproxy over each link, for 10 s each way:
 
-| Link | Datagrams | Link alone | Through rustyproxy | `udp_threads: 4` |
-|---|---|---|---|---|
-| Direct | 1400 B | 3.1-3.2 Gbit/s | 2.2-2.3 Gbit/s | 3.1-3.2 Gbit/s |
-| Direct | 1200 B | 2.6-2.8 Gbit/s | 1.85-1.95 Gbit/s | 2.6-2.8 Gbit/s |
-| WireGuard | 1400 B | almost nothing, fragmented | 20-500 Mbit/s, fragmented | 13 Mbit/s, fragmented |
-| WireGuard | 1200 B | 1.15 Gbit/s | 1.75-1.9 Gbit/s | 1.75 Gbit/s |
-| WireGuard over phantun | 1400 B | 590-650 Mbit/s | 320 Mbit/s, fragmented | 300 Mbit/s, fragmented |
-| WireGuard over phantun | 1200 B | 550-570 Mbit/s | 565-580 Mbit/s | 580-595 Mbit/s |
+| Link | Link alone | Through rustyproxy | TCP through rustyproxy, up / down |
+|---|---|---|---|
+| Direct | 2.05-2.56 Gbit/s | 1.97-2.18 Gbit/s | 8-8.3 / 5.1-6.1 Gbit/s |
+| WireGuard | 1.16-1.19 Gbit/s | 1.67-1.73 Gbit/s | 1.59 / 1.61 Gbit/s |
+| WireGuard over phantun | 0.50-0.55 Gbit/s | 0.58-0.62 Gbit/s | 0.64 / 0.75 Gbit/s |
+| WireGuard over rustytun | 0.81-0.89 Gbit/s | 1.14-1.42 Gbit/s | 1.61 / 1.14 Gbit/s |
+| WireGuard over mimic | 0.96-1.01 Gbit/s | 1.30-1.38 Gbit/s | 1.44-1.58 / 1.39-1.59 Gbit/s |
 
-- With one lane, the agent's thread that packs its replies fills a vCPU at about
-  200 000 datagrams per second, 2 Gbit/s, while the others read and send for it;
-  four lanes carry what the direct link does alone. Over WireGuard and phantun, one
-  lane carries as much as four.
-- WireGuard carries more under rustyproxy than alone: rustyproxy hands it runs of
-  datagrams as single GSO messages, where iperf3 sends one datagram per call.
-- A 1400-byte datagram takes 1428 bytes as an IP packet: more than WireGuard's
-  default 1420-byte MTU, and with rustyproxy's 22 bytes, more than the 1428 of
-  WireGuard over phantun too. The kernel then sends it as two fragments, and at
-  these rates most of them are lost, more or fewer from one run to the next. Game
-  datagrams usually stay around 1200 bytes, which fit everywhere.
+- The agent's VM, which sends, fills its 4 vCPU in every run: what gets through is
+  what each link costs it per packet. With rustyproxy, the agent's thread that packs
+  its replies fills a vCPU at about 200 000 datagrams per second, 2 Gbit/s, while
+  the others read and send for it.
+- WireGuard and the tunnels carry more under rustyproxy than alone: rustyproxy hands
+  WireGuard runs of datagrams as single GSO messages, where iperf3 sends one
+  datagram per call.
+- 1400-byte datagrams take 1450 bytes as IP packets in rustyproxy's records: more
+  than the 1428 of the tunnels' MTU, and than WireGuard's default 1420 alone. The
+  kernel then sends each as two fragments, and at these rates most of them are lost,
+  the more the faster the link: 311-316 Mbit/s get through over phantun, 1-82 over
+  the others. Game datagrams usually stay around 1200 bytes, which fit everywhere.
 
 ### Tuning the hosts
 
 - **UDP buffers.** phantun keeps the default 208 KB socket buffers, and its sockets
-  were overflowing (millions of drops). Raising the defaults took TCP over the bare
-  tunnel from 200 to 350 Mbit/s, and UDP from 340 to 400 Mbit/s before loss.
+  were overflowing (millions of drops); rustytun and mimic, in the kernel, have
+  none. Raising the defaults took TCP over phantun alone from 200 to 350 Mbit/s,
+  and UDP from 340 to 400 Mbit/s before loss.
 - **BBR.** On a quiet home connection, cubic and BBR are close (BBR adds about 25 %
   to the proxied upload). When the home connection is busy, cubic collapses (150 to
   520 Mbit/s from one minute to the next during a download) where BBR holds.
 - **No `fq` qdisc.** BBR paces by itself since Linux 4.13. `fq` limits each flow to
-  100 queued packets, and all of phantun's traffic is a single flow: under load,
-  `fq` dropped tens of thousands of packets that `fq_codel` lets through.
+  100 queued packets, and all of a tunnel's traffic is a single flow: under load,
+  `fq` dropped tens of thousands of phantun's packets that `fq_codel` lets
+  through.
 
 ```nix
 boot.kernel.sysctl = {

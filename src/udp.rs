@@ -1,8 +1,8 @@
 //! Batched datagram I/O: `recvmmsg(2)`, `sendmmsg(2)` and an `epoll(7)` wrapper.
 //!
 //! Small game datagrams are packed into tunnel datagrams up to the path MTU by
-//! [`Packer`]: WireGuard and phantun pay per packet, not per byte. Packing only uses
-//! what one receive call returned, so it never delays anything.
+//! [`Packer`]: WireGuard and its tunnels pay per packet, not per byte. Packing only
+//! uses what one receive call returned, so it never delays anything.
 //!
 //! Large datagrams cost per packet too, in the kernel: runs of them to one destination
 //! are sent as one UDP GSO message, and the kernel hands over runs it received as one
