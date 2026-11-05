@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -26,7 +26,19 @@ pub struct Edge {
     /// Network interfaces whose UDP datagrams to the listeners go through AF_XDP.
     #[serde(default)]
     pub xdp: Vec<String>,
+    /// Limits on new UDP flows through AF_XDP, which nftables never sees.
+    pub xdp_limits: Option<XdpLimits>,
     pub services: Vec<EdgeService>,
+}
+
+/// New flows a second, in bursts of twice as many.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct XdpLimits {
+    /// From one IPv4 address or IPv6 /64.
+    pub per_address: NonZeroU32,
+    /// To one port, all clients together.
+    pub per_port: NonZeroU32,
 }
 
 #[derive(Deserialize)]
@@ -186,6 +198,9 @@ impl Edge {
         if self.services.is_empty() {
             return Err("no services".into());
         }
+        if self.xdp_limits.is_some() && self.xdp.is_empty() {
+            return Err("xdp_limits without xdp".into());
+        }
         // Ids only need to be unique on each agent, which checks its own: two agents
         // may well each have a "game" service.
         let mut listening = HashSet::new();
@@ -327,6 +342,9 @@ mod tests {
 {"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"minecraft","listen":["[::]:1"],"hosts":{"X.example":"a","x.example.":"a"}}]} => duplicate host
 {"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"minecraft","listen":["[::]:1"],"hosts":{"x":"c"}}]} => unknown agent c
 {"role":"edge","agents":{"a":"10.0.0.1:1"},"services":[{"id":"g","protocol":"tcp","listen":["[::]:1"],"listn":[]}]} => unknown field
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"xdp":["eth0"],"xdp_limits":{"per_address":10,"per_port":1000},"services":[{"id":"g","protocol":"udp","listen":["[::]:1"]}]} =>
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"xdp_limits":{"per_address":10,"per_port":1000},"services":[{"id":"g","protocol":"udp","listen":["[::]:1"]}]} => xdp_limits without xdp
+{"role":"edge","agents":{"a":"10.0.0.1:1"},"xdp":["eth0"],"xdp_limits":{"per_address":0,"per_port":1000},"services":[{"id":"g","protocol":"udp","listen":["[::]:1"]}]} => nonzero
 {"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"[::1]:1"}]},{"id":"g","protocol":"udp","upstreams":[{"address":"name.example:1"}]},{"id":"mc","protocol":"minecraft","hosts":{"*":[{"address":"10.0.0.9:1"}]}}]} =>
 {"role":"agent","tunnel":"10.0.0.1:1","services":[]} => no services
 {"role":"agent","tunnel":"10.0.0.1:1","udp_threads":0,"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1"}]}]} => nonzero

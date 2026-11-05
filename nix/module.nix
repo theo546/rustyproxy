@@ -8,9 +8,19 @@
 let
   cfg = config.services.rustyproxy;
   settingsFormat = pkgs.formats.json { };
+  # nftables never sees what the edge takes through XDP: the edge applies limits.*
+  # to it itself, unless the settings give their own xdp_limits.
+  settings =
+    lib.optionalAttrs (useXdp && useLimits) {
+      xdp_limits = {
+        per_address = limits.perAddress;
+        per_port = limits.perPort;
+      };
+    }
+    // cfg.settings;
   # Checked at build time: a configuration the proxy refuses never gets deployed.
   configFile = pkgs.runCommand "rustyproxy.json" { } ''
-    json=${settingsFormat.generate "rustyproxy.json" cfg.settings}
+    json=${settingsFormat.generate "rustyproxy.json" settings}
     ${lib.getExe cfg.package} --check $json
     cp $json $out
   '';
@@ -141,7 +151,8 @@ in
         description = ''
           Rate-limit new TCP connections and UDP flows on an edge's ports with
           nftables, before they reach the tunnel. Players already connected are not
-          affected. Only applies to edges.
+          affected. Only applies to edges. With `xdp`, the edge limits the UDP it
+          takes that way itself, through its `xdp_limits` setting.
         '';
       };
       perAddress = lib.mkOption {
@@ -196,11 +207,6 @@ in
         message = "services.rustyproxy.transparent.replyMark must differ from the mark setting.";
       }
     ];
-
-    warnings = lib.optional (useXdp && useLimits) ''
-      services.rustyproxy.limits do not apply to UDP datagrams the edge takes through
-      XDP, which nftables never sees.
-    '';
 
     services.rustyproxy.settings.mark = lib.mkIf transparent.enable (lib.mkDefault 123);
 

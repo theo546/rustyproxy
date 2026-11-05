@@ -60,7 +60,8 @@ carrying the service, the client address and the address the client reached:
   builds, to the MAC address the client's last datagram came from, so there is no
   neighbor table to consult. The kernel still carries everything else, fragments
   included, the replies too large for the interface's MTU, and those of clients not
-  met yet. The program goes away with the edge.
+  met yet. The program goes away with the edge. Neither does nftables see those
+  datagrams: with `xdp_limits`, the lanes limit new flows themselves.
 
 An agent trusts whatever reaches its tunnel address: anyone able to send it traffic
 can reach its upstreams, with any client address. Bind it to the WireGuard address
@@ -110,6 +111,7 @@ address needs a restart.
 | `services[].hosts` | For `minecraft`: agents by hostname, case-insensitive. Other hostnames go to `agent`. |
 | `udp_threads` | UDP lanes, 1 by default. A lane packs the datagrams of its own clients together: one sends the fewest packets, which WireGuard and phantun are charged for. More lanes raise the UDP ceiling over links that are not, see [Performance](#performance). Changes on restart. |
 | `xdp` | Network interfaces whose UDP datagrams to the listeners go through AF_XDP, none by default; each receive queue goes to lane `queue % udp_threads`. Needs `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, 4 MiB of locked memory per queue, and an MTU of at most 1778. Where it cannot, the edge says why and carries everything through the kernel. Datagrams taken that way cross neither nftables nor iptables. Changes on restart. |
+| `xdp_limits` | `{"per_address": 10, "per_port": 1000}`: new UDP flows a second taken through `xdp`, from one IPv4 address or IPv6 /64 and to one port, with bursts of twice as many; none by default. Datagrams of a new flow over either limit are dropped, and their count logged each minute. A flow counts from its first datagram, without waiting for a reply as conntrack does, and stays known until its lane, at 16384 flows, forgets the half quiet the longest. Changes on reload. |
 
 A `minecraft` service on the edge reads the handshake to pick the agent, which then
 routes the hostname to an upstream.
@@ -237,8 +239,8 @@ Players already connected are never limited. See `limits.*`.
 nftables and systemd-networkd (`networking.useNetworkd`).
 
 An edge with `xdp` gets the capabilities, the `bpf` system call and the locked
-memory it needs. The rate limits above never see the UDP datagrams it takes that
-way: the module warns when both are on.
+memory it needs. nftables never sees the UDP datagrams it takes that way: the
+module has the edge apply the limits above to them itself, with `xdp_limits`.
 
 ### Docker
 
@@ -363,6 +365,10 @@ lets 1000 players through. From 2000 players on, every version loses about as mu
 directly too: the VMs' network drops the packets, not rustyproxy. `xdp` still cuts
 the p50 of what gets through by a quarter to a half.
 
+`xdp_limits` looks up each datagram's flow, 27 ns on a Ryzen 9 5900X, as much as
+the lookup of its client's MAC address: 0.2 % of a core at 1000 players. A datagram
+of a new flow it refuses costs 57 ns. Its 16384 flows take a lane up to 2 MB.
+
 With `udp_threads: 4` on the edge, 1000 players lose 0.5-1.5 % with a p50 of 42-48
 ms on 4 vCPU, 0.2-0.5 % and 41-43 ms on 2: each lane only packs its own clients'
 datagrams together, so phantun gets more packets. Over links where packets cost
@@ -431,8 +437,8 @@ cargo test --workspace
 
 `nix flake check` also builds the package and boots client, edge, agent and backend
 VMs to check what upstreams see over IPv4 and IPv6, that clients' UDP bypasses the
-edge's kernel through AF_XDP, that agent and edge reload without restarting, and
-that the edge limits a connection flood.
+edge's kernel through AF_XDP and has its new flows limited there, that agent and
+edge reload without restarting, and that the edge limits a connection flood.
 
 Miri runs the unit tests under both of its aliasing models. It cannot make system
 calls: those of `src/udp.rs` go to a stand-in kernel, `src/udp/kernel.rs`, which

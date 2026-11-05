@@ -28,6 +28,9 @@ use crate::udp::{Dest, Epoll, Packer, RecvBatch, SendBuf};
 use crate::xdp::{self, Xdp, frame};
 use crate::{minecraft, net, splice};
 
+mod limits;
+use limits::{Budgets, Flows, Limits};
+
 /// What a configuration turns into.
 #[derive(Default)]
 struct Edge {
@@ -37,6 +40,7 @@ struct Edge {
     udp: Vec<Option<UdpListener>>,
     /// The only sources UDP replies are accepted from.
     agents: Vec<SocketAddr>,
+    xdp_limits: Option<Limits>,
 }
 
 /// The edge in use, replaced on reload.
@@ -139,12 +143,16 @@ pub fn start(config: &config::Edge) -> io::Result<Handle> {
             }
         });
     }
+    let budgets = Arc::<Mutex<Budgets>>::default();
+    if handle.xdp.is_some() {
+        tokio::spawn(limits::log(budgets.clone()));
+    }
     let mut sockets = sockets.into_iter();
     // On a single CPU, a second thread only adds switches, and clients' datagrams that
     // pile up while replies go out pack better.
     let split = std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
     for (index, tunnel) in tunnels.into_iter().enumerate() {
-        let (current, epolls) = (handle.current.clone(), epolls.clone());
+        let (current, epolls, budgets) = (handle.current.clone(), epolls.clone(), budgets.clone());
         let xdp::Lane { rx, tx } = sockets.next().unwrap_or_default();
         let neighbors = Neighbors::default();
         let replies = (tunnel.try_clone()?, tx, neighbors.clone());
@@ -159,7 +167,8 @@ pub fn start(config: &config::Edge) -> io::Result<Handle> {
         };
         crate::spawn_thread(&format!("udp-{index}"), move || {
             let replies = replies.map(|replies| FromAgents::new(index, replies));
-            ToAgents::new(index, tunnel, rx, neighbors)?.run(&current, &epolls[index], replies)
+            let to_agents = ToAgents::new(index, tunnel, rx, budgets, neighbors)?;
+            to_agents.run(&current, &epolls[index], replies)
         })?;
     }
     Ok(handle)
@@ -250,6 +259,7 @@ impl Handle {
                 .collect(),
             udp: slots,
             agents: config.agents.values().copied().map(proto::unmap).collect(),
+            xdp_limits: config.xdp_limits.map(Limits::from),
         });
         // Once the lanes can find the new listeners of what AF_XDP sockets hand over.
         if let (Some(xdp), Some(listeners)) = (&self.xdp, xdp_listeners) {
@@ -380,6 +390,10 @@ struct ToAgents {
     batch: RecvBatch,
     packer: Packer,
     xdp: Vec<xdp::Rx>,
+    /// What `xdp_limits` let through of the AF_XDP sockets' datagrams, and the
+    /// budgets of all lanes.
+    flows: Flows,
+    budgets: Arc<Mutex<Budgets>>,
     /// Shared with the replies' thread, and what this one last put there.
     neighbors: Neighbors,
     told: HashMap<(IpAddr, IpAddr), (usize, [u8; 6])>,
@@ -390,6 +404,7 @@ impl ToAgents {
         index: usize,
         tunnel: UdpSocket,
         xdp: Vec<xdp::Rx>,
+        budgets: Arc<Mutex<Budgets>>,
         neighbors: Neighbors,
     ) -> io::Result<Self> {
         Ok(Self {
@@ -398,6 +413,8 @@ impl ToAgents {
             tunnel,
             batch: RecvBatch::new(),
             xdp,
+            flows: Flows::default(),
+            budgets,
             neighbors,
             told: HashMap::new(),
         })
@@ -482,11 +499,14 @@ impl ToAgents {
             tunnel,
             packer,
             xdp,
+            flows,
+            budgets,
             neighbors,
             told,
             ..
         } = self;
         let mut header = [0; proto::MAX_LEN];
+        let limits = edge.xdp_limits.map(|limits| (limits, Instant::now()));
         xdp[k].recv(|frame| {
             let Some(datagram) = frame::parse(frame) else {
                 return;
@@ -494,6 +514,12 @@ impl ToAgents {
             let Some((index, listener)) = edge.listener(datagram.destination) else {
                 return;
             };
+            let listener_port = (index, datagram.destination.port());
+            if let Some((limits, now)) = &limits
+                && !flows.admit(budgets, limits, datagram.source, listener_port, *now)
+            {
+                return;
+            }
             let (client, neighbor) = (
                 (datagram.source.ip(), datagram.destination.ip()),
                 (k, datagram.peer),

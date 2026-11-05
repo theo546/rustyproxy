@@ -1,8 +1,8 @@
 # Boots a client, an edge, an agent and a backend and checks, over IPv4 and IPv6,
 # what address upstreams see: the client's for transparent upstreams (behind the
 # agent or on the agent itself), the agent's otherwise. The edge takes UDP from
-# clients through AF_XDP. Then reloads the agent and the edge, and floods the edge
-# with new connections.
+# clients through AF_XDP, and limits new UDP flows itself there. Then reloads the
+# agent and the edge, and floods the edge with new connections.
 #
 # The test driver numbers nodes alphabetically and gives node N the addresses
 # 192.168.V.N and 2001:db8:V::N on each of its VLANs V.
@@ -72,28 +72,36 @@ let
         sys.exit(f"no reply from {host} port {port}")
   '';
 
-  # Opens COUNT connections at once and prints how many got through in a second.
+  # Opens COUNT connections or UDP flows at once and prints how many got through in
+  # a second.
+  # usage: flood tcp|udp HOST PORT COUNT
   flood = pkgs.writers.writePython3Bin "flood" { } ''
     import socket
     import sys
     import time
 
-    host, port, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+    proto, host, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+    kind = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
     sockets = []
-    for _ in range(count):
-        s = socket.socket()
+    for _ in range(int(sys.argv[4])):
+        s = socket.socket(socket.AF_INET, kind)
         s.setblocking(False)
         s.connect_ex((host, port))
+        if kind == socket.SOCK_DGRAM:
+            s.send(b"hi")
         sockets.append(s)
     time.sleep(1)
-    connected = 0
+    through = 0
     for s in sockets:
         try:
-            s.getpeername()
-            connected += 1
+            if kind == socket.SOCK_STREAM:
+                s.getpeername()
+            else:
+                s.recv(64)
+            through += 1
         except OSError:
             pass
-    print(connected)
+    print(through)
   '';
 
   whoamiService = args: {
@@ -282,6 +290,12 @@ pkgs.testers.runNixOSTest {
         for edge_ip in ["192.168.3.4", "2001:db8:3::4"]:
             retry(lambda _: bypassed(edge_ip), timeout_seconds=30)
 
+    with subtest("the edge rate-limits new UDP flows per address through AF_XDP"):
+        # Until the client's budget is full again: a burst of 20.
+        client.succeed("sleep 2")
+        through = int(client.succeed("flood udp 192.168.3.4 7002 200"))
+        assert 20 <= through <= 22, f"{through} flows got through"
+
     with subtest("the agent reloads its configuration in place"):
         pid = agent.succeed("systemctl show -P MainPID rustyproxy")
         agent.succeed("/run/booted-system/specialisation/reload/bin/switch-to-configuration test")
@@ -299,7 +313,10 @@ pkgs.testers.runNixOSTest {
         assert out == "192.168.3.3", f"upstream saw {out} through the new port"
 
     with subtest("the edge rate-limits new connections per address"):
-        connected = int(client.succeed("flood 192.168.3.4 7000 200"))
+        connected = int(client.succeed("flood tcp 192.168.3.4 7000 200"))
         assert 10 <= connected < 100, f"{connected} connections got through"
+
+    with subtest("the edge logs the UDP flows it refused"):
+        edge.wait_until_succeeds("journalctl -u rustyproxy | grep -q 'over the limit per address'")
   '';
 }
