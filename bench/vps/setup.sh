@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Prepares three Debian VMs: rustyproxy-bench on each, an iperf3 server and a UDP echo
-# next to the agent, and three links from edge to agent: direct, WireGuard, and
-# WireGuard over phantun.
-# usage: setup.sh RUSTYPROXY_BENCH, a static build (see build.sh)
+# Prepares the Debian VMs: rustyproxy-bench on each, an iperf3 server and a UDP echo
+# next to the agent, and five links from edge to agent: direct, WireGuard, and
+# WireGuard over phantun, rustytun and mimic.
+# usage: setup.sh RUSTYPROXY_BENCH RUSTYTUN, static builds (see build.sh, and
+#        rustytun's Dockerfile)
 source "$(dirname "$0")/common.sh"
-bench=${1:?usage: setup.sh RUSTYPROXY_BENCH}
+bench=${1:?usage: setup.sh RUSTYPROXY_BENCH RUSTYTUN} rustytun=${2:?}
 phantun=https://github.com/dndx/phantun/releases/download/v0.8.1/phantun_x86_64-unknown-linux-musl.zip
 phantun_sha256=0cf40f0ac48411f8ced94ce0afd617105c6b9a69ad8db137c3b1e4d184d6fcdb
 
@@ -20,7 +21,7 @@ net.ipv4.tcp_fastopen = 3
 net.ipv4.ip_forward = 1'
 
 declare -A key
-for host in "$EDGE" "$AGENT" "$PLAYERS"; do
+for host in "${HOSTS[@]}"; do
   on "$host" "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -qq -y \
       iperf3 nftables python3 wireguard-tools >/dev/null
     mkdir -p $OPT && echo '$sysctls' > /etc/sysctl.d/90-rpbench.conf
@@ -30,12 +31,17 @@ done
 for host in "$EDGE" "$AGENT"; do
   on "$host" "cd $OPT && curl -sSfL -o phantun.zip $phantun
     echo '$phantun_sha256  phantun.zip' | sha256sum -c --quiet
-    python3 -I -m zipfile -e phantun.zip . && chmod +x phantun_* && rm phantun.zip"
+    python3 -I -m zipfile -e phantun.zip . && chmod +x phantun_* && rm phantun.zip
+    DEBIAN_FRONTEND=noninteractive apt-get install -qq -y linux-headers-\$(uname -r) \
+      mimic mimic-dkms >/dev/null
+    modprobe mimic"
+  scp -q "$rustytun" "root@$host:$OPT/rustytun"
   key[$host]=$(on "$host" "umask 077 && wg genkey > $OPT/wg.key && wg pubkey < $OPT/wg.key")
 done
 
-# The edge: WireGuard on 51900, WireGuard for phantun on 51820 behind phantun's fake
-# TCP on 4567, and echoes only for the players.
+# The edge: WireGuard on 51900; WireGuard for phantun on 51820 behind phantun's fake
+# TCP on 4567, for rustytun on 51821 behind its fake TCP on 4568, for mimic on 51903;
+# and echoes only for the players.
 on "$EDGE" "set -e
   ext=\$(ip route get 1.1.1.1 | grep -oP 'dev \K\S+')
   ip link add rpwg type wireguard
@@ -49,6 +55,15 @@ on "$EDGE" "set -e
   systemd-run -q --unit rpbench-phantun $OPT/phantun_server --local 4567 \
     --remote 127.0.0.1:51820 --tun rpts --tun-local 192.168.201.1 \
     --tun-peer 192.168.201.2 --ipv4-only
+  ip link add rprt type wireguard
+  wg set rprt listen-port 51821 private-key $OPT/wg.key \
+    peer ${key[$AGENT]} allowed-ips 10.102.0.2/32
+  ip address add 10.102.0.1/24 dev rprt && ip link set rprt mtu 1428 up
+  systemd-run -q --unit rpbench-rustytun $OPT/rustytun --listen 4568:51821
+  ip link add rpmi type wireguard
+  wg set rpmi listen-port 51903 private-key $OPT/wg.key \
+    peer ${key[$AGENT]} allowed-ips 10.103.0.2/32
+  ip address add 10.103.0.1/24 dev rpmi && ip link set rpmi mtu 1428 up
   nft -f - <<EOF
 table inet rpbench {
   chain prerouting {
@@ -77,9 +92,18 @@ on "$AGENT" "set -e
   systemd-run -q --unit rpbench-phantun $OPT/phantun_client --local 127.0.0.1:4567 \
     --remote $EDGE:4567 --tun rptc --tun-local 192.168.200.1 \
     --tun-peer 192.168.200.2 --ipv4-only
+  ip link add rprt type wireguard
+  wg set rprt private-key $OPT/wg.key peer ${key[$EDGE]} endpoint $EDGE:4568 \
+    allowed-ips 10.102.0.1/32 persistent-keepalive 25
+  ip address add 10.102.0.2/24 dev rprt && ip link set rprt mtu 1428 up
+  systemd-run -q --unit rpbench-rustytun $OPT/rustytun --remote $EDGE:4568
+  ip link add rpmi type wireguard
+  wg set rpmi private-key $OPT/wg.key peer ${key[$EDGE]} endpoint $EDGE:51903 \
+    allowed-ips 10.103.0.1/32 persistent-keepalive 25
+  ip address add 10.103.0.2/24 dev rpmi && ip link set rpmi mtu 1428 up
   systemd-run -q --unit rpbench-iperf iperf3 -s -p 5201
-  systemd-run -q --unit rpbench-echo $OPT/rustyproxy-bench udp-echo 127.0.0.1:7000 \
-    --threads 2
+  systemd-run -q --unit rpbench-echo $AGENT_CPUS $OPT/rustyproxy-bench udp-echo \
+    127.0.0.1:7000 --threads 2
   nft -f - <<EOF
 table inet rpbench {
   chain postrouting {
@@ -118,5 +142,7 @@ EOF
 
 sleep 5
 for link in "${!VIA[@]}"; do
+  link_up "$link"
   echo "$link: $(on "$EDGE" "ping -q -c 5 -i 0.2 ${VIA[$link]} | tail -1")"
+  link_down "$link"
 done

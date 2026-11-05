@@ -14,7 +14,7 @@ game() { # name v link players cpus
   local e0 a0 v0 e1 a1 v1 out loss p50 p99
   e0=$(ticks "$EDGE" "rpbench-edge-$1") a0=$(ticks "$AGENT" "rpbench-agent-$1-$3")
   v0=$(busy "$EDGE")
-  out=$(on "$PLAYERS" "ulimit -n 65536; $OPT/rustyproxy-bench udp $EDGE:76$2${LINK[$3]} \
+  out=$(on "$PLAYERS" "ulimit -n 65536; $PLAYERS_CPUS $OPT/rustyproxy-bench udp $EDGE:76$2${LINK[$3]} \
     --secs 8 --flows $4 --pps ${PPS:-66} --size ${SIZE:-300} --threads 4")
   e1=$(ticks "$EDGE" "rpbench-edge-$1") a1=$(ticks "$AGENT" "rpbench-agent-$1-$3")
   v1=$(busy "$EDGE")
@@ -31,6 +31,7 @@ for cpus in ${CPUS:-4 2 1}; do
   for players in ${COUNTS:-500 1000}; do
     for round in $(seq "${ROUNDS:-2}"); do
       for link in ${LINKS:-phantun}; do
+        link_up "$link"
         order=$(seq ${#versions[@]})
         if ((round % 2 == 0)); then
           order=$(seq ${#versions[@]} -1 1)
@@ -39,6 +40,7 @@ for cpus in ${CPUS:-4 2 1}; do
           spec=${versions[v - 1]}
           game "${spec%%=*}" "$v" "$link" "$players" "$cpus"
         done
+        link_down "$link"
       done
     done
   done

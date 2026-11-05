@@ -6,12 +6,13 @@
 source "$(dirname "$0")/common.sh"
 link=${1:?usage: hops.sh LINK PLAYERS NAME=BINARY[:LANES]} players=${2:?} spec=${3:?}
 deploy "$spec"
-trap undeploy EXIT
+trap 'link_down "$link"; undeploy' EXIT
+link_up "$link"
 
 # Packets through the NIC and the tunnel interfaces, UDP socket errors, NIC qdisc drops.
 counters() {
   on "$1" 'ext=$(ip route get 1.1.1.1 | grep -oP "dev \K\S+")
-    for dev in $ext rpwg rpph; do
+    for dev in $ext rpwg rpph rprt rpmi; do
       [ -e /sys/class/net/$dev ] || continue
       for stat in rx_packets tx_packets rx_dropped tx_dropped; do
         echo "$dev.$stat $(cat /sys/class/net/$dev/statistics/$stat)"; done; done
@@ -20,10 +21,10 @@ counters() {
 }
 
 declare -A before
-for host in "$PLAYERS" "$EDGE" "$AGENT"; do
+for host in "${HOSTS[@]}"; do
   before[$host]=$(counters "$host")
 done
-on "$PLAYERS" "ulimit -n 65536; $OPT/rustyproxy-bench udp $EDGE:761${LINK[$link]} --secs 8 \
+on "$PLAYERS" "ulimit -n 65536; $PLAYERS_CPUS $OPT/rustyproxy-bench udp $EDGE:761${LINK[$link]} --secs 8 \
   --flows $players --pps ${PPS:-66} --size ${SIZE:-300} --threads 4" >"${TMPDIR:-/tmp}/rpbench-hops.$$" &
 sleep 6
 for host in "$EDGE" "$AGENT"; do
@@ -38,7 +39,7 @@ done
 wait
 echo "== players: $(grep -oE 'sent=[0-9]+|received=[0-9]+|loss=[^ ]*' "${TMPDIR:-/tmp}/rpbench-hops.$$" | tr '\n' ' ')"
 rm "${TMPDIR:-/tmp}/rpbench-hops.$$"
-for host in "$PLAYERS" "$EDGE" "$AGENT"; do
+for host in "${HOSTS[@]}"; do
   echo "== $host, during the run"
   join <(sort <<<"${before[$host]}") <(counters "$host" | sort) |
     awk '{printf "  %s %d\n", $1, $3 - $2}'

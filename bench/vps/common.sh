@@ -1,11 +1,12 @@
-# shellcheck shell=bash
-# Sourced by the scripts here: the three VMs, the links between edge and agent, and
-# the rustyproxy versions under test.
+# shellcheck shell=bash disable=SC2034 # what the scripts sourcing this use
+# Sourced by the scripts here: the VMs, the links between edge and agent, and the
+# rustyproxy versions under test.
 set -euo pipefail
 
 : "${EDGE:?set EDGE to the public IPv4 address of the edge VM}"
 : "${AGENT:?set AGENT to the public IPv4 address of the agent VM}"
-: "${PLAYERS:?set PLAYERS to the public IPv4 address of the players VM}"
+: "${PLAYERS:?set PLAYERS to the public IPv4 address of the players VM, which may be the agent VM}"
+mapfile -t HOSTS < <(printf '%s\n' "$EDGE" "$AGENT" "$PLAYERS" | sort -u)
 
 # What setup.sh installs lives here; its units, interfaces and tables are rpbench too.
 OPT=/opt/rpbench
@@ -17,15 +18,53 @@ on() { # host command
 }
 
 # The agent's address over each link, and the digit of the link in ports.
-declare -A VIA=([direct]=$AGENT [wireguard]=10.199.0.2 [phantun]=10.100.0.2)
-declare -A LINK=([direct]=1 [wireguard]=2 [phantun]=3)
+declare -A VIA=([direct]=$AGENT [wireguard]=10.199.0.2 [phantun]=10.100.0.2
+  [rustytun]=10.102.0.2 [mimic]=10.103.0.2)
+declare -A LINK=([direct]=1 [wireguard]=2 [phantun]=3 [rustytun]=4 [mimic]=5)
+
+# Players on the agent's VM get half its CPUs, the agent and the echo the other half.
+AGENT_CPUS='' PLAYERS_CPUS=''
+if [[ $PLAYERS == "$AGENT" ]]; then
+  half=$(($(on "$AGENT" nproc) / 2))
+  AGENT_CPUS="-p AllowedCPUs=0-$((half - 1))" PLAYERS_CPUS="taskset -c $half-$((half * 2 - 1))"
+fi
+
+# mimic runs only for its own link's measurements: its XDP program turns the edge's
+# receive offloads off, for every link, and takes the place `:xdp` versions need.
+link_up() { # link
+  [[ $1 == mimic ]] || return 0
+  on "$EDGE" "ext=\$(ip route get 1.1.1.1 | grep -oP 'dev \K\S+')
+    if ip link show \$ext | grep -q ' xdp'; then
+      echo \"mimic: an XDP program is on the edge's interface already\" >&2
+      exit 1
+    fi
+    systemd-run -q --unit rpbench-mimic mimic run -f local=$EDGE:51903 \$ext"
+  # Then waits for its connection: datagrams leave as plain UDP until then.
+  on "$AGENT" "since=\$(date +%s.%N)
+    systemd-run -q --unit rpbench-mimic mimic run -f remote=$EDGE:51903 \
+      \$(ip route get 1.1.1.1 | grep -oP 'dev \K\S+')
+    for _ in \$(seq 30); do
+      ping -q -c 1 -W 1 10.103.0.1 >/dev/null
+      journalctl -u rpbench-mimic --since @\$since -o cat | grep -q 'connection established' && exit
+      sleep 1
+    done
+    echo 'mimic: no connection after 30 s' >&2
+    exit 1"
+}
+
+link_down() { # link
+  [[ $1 == mimic ]] || return 0
+  for host in "$EDGE" "$AGENT"; do
+    on "$host" "systemctl stop rpbench-mimic; systemctl reset-failed rpbench-mimic 2>/dev/null; true"
+  done
+}
 
 # Starts each NAME=BINARY[:LANES][:xdp] on edge and agent. Version v, numbered from 1
 # in order, has its agent for link l on port 57vl, and its edge forwards
 # 127.0.0.1:54vl (iperf3, TCP and UDP) and [::]:76vl (UDP echo) over that link. LANES
 # sets the edge's udp_threads, which versions before it do not know; xdp has it take
 # its players' datagrams through AF_XDP on the edge's external interface, which only
-# one version at a time can.
+# one version at a time can, and not while mimic runs.
 deploy() {
   undeploy
   local v=0 spec name binary lanes xdp threads link l agents services
@@ -46,7 +85,7 @@ deploy() {
     for link in "${!LINK[@]}"; do
       l=${LINK[$link]}
       on "$AGENT" "cat > $OPT/agent-$name-$link.json && systemd-run -q \
-        --unit rpbench-agent-$name-$link -p LimitNOFILE=1048576 \
+        --unit rpbench-agent-$name-$link -p LimitNOFILE=1048576 $AGENT_CPUS \
         $OPT/bin-$name $OPT/agent-$name-$link.json" <<EOF
 {"role":"agent","tunnel":"${VIA[$link]}:57$v$l","services":[
   {"id":"iperf","protocol":"tcp","upstreams":[{"address":"127.0.0.1:5201"}]},
