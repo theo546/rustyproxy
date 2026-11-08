@@ -429,6 +429,11 @@ impl Packer {
         if size > SLOT {
             return;
         }
+        // Once per batch: flushing an empty packer then costs no clock read.
+        if self.count == 0 && self.measured.elapsed() >= net::MTU_REFRESH {
+            self.limits.clear();
+            self.measured = Instant::now();
+        }
         let limit = *self
             .limits
             .entry(dest)
@@ -464,7 +469,15 @@ impl Packer {
         self.iovs[index].iov_len += size;
     }
 
+    /// Inlined, so that flushing an empty packer costs a comparison, not a call.
+    #[inline]
     pub fn flush(&mut self, fd: RawFd) {
+        if self.count > 0 {
+            self.send(fd);
+        }
+    }
+
+    fn send(&mut self, fd: RawFd) {
         let (data, iovs, names) = (
             self.data.as_mut_ptr(),
             self.iovs.as_mut_ptr(),
@@ -492,10 +505,6 @@ impl Packer {
         }
         self.count = 0;
         self.open.clear();
-        if self.measured.elapsed() >= net::MTU_REFRESH {
-            self.limits.clear();
-            self.measured = Instant::now();
-        }
     }
 }
 
