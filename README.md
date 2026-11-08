@@ -24,8 +24,9 @@ player ──► edge (public VPS) ══ WireGuard ══► agent (home server
 
 Traffic crosses the edge–agent link unencrypted, behind a small header giving the
 service, the client's address and the address it reached: the link must be private
-and authenticated, as WireGuard is. An agent trusts whatever reaches its tunnel
-address, with any client address, so bind it to the WireGuard address.
+and authenticated, as WireGuard is. What reaches one of an agent's tunnels, with any
+client address, reaches only that tunnel's services: bind each tunnel to the agent's
+address on the WireGuard link of the edges it serves.
 
 - **TCP**: one connection to the agent per client connection, starting with the
   header, then `splice(2)`: the kernel moves the bytes without copying them to
@@ -89,7 +90,7 @@ need a restart.
 | `services[].agent` | Agent to forward to. Can be left out when there is only one. |
 | `services[].hosts` | For `minecraft`: agents by hostname, case-insensitive. Other hostnames go to `agent`. |
 | `udp_threads` | UDP lanes, 1 by default. One lane sends the fewest packets, which WireGuard and fake TCP tunnels pay for; more raise the UDP ceiling over links that do not, see [Performance](#performance). Restart. |
-| `xdp` | Network interfaces whose UDP datagrams to the listeners go through AF_XDP, none by default; receive queue *n* goes to lane *n* % `udp_threads`. Needs `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, 4 MiB of locked memory per queue and an MTU of at most 1778; otherwise the edge says why and carries everything through the kernel. These datagrams bypass nftables and iptables. Restart. |
+| `xdp` | Network interfaces whose UDP datagrams to the listeners go through AF_XDP, none by default; receive queue *n* goes to lane *n* % `udp_threads`. Needs `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_NET_RAW`, 4 MiB of locked memory per queue and an MTU of at most 1778; otherwise the edge says why and carries everything through the kernel. These datagrams bypass nftables, iptables and conntrack: replies to UDP leaving the host from a listened port, as a masqueraded torrent client's uTP and DHT do, would go to the edge too. Restart. |
 | `xdp_limits` | `{"per_address": 10, "per_port": 1000}`: new UDP flows per second through `xdp`, from one IPv4 address or IPv6 /64 and to one port, in bursts of twice as many; none by default. Datagrams of new flows over a limit are dropped and counted in the log each minute. A flow counts from its first datagram (conntrack waits for a reply); a lane remembers 16384, then forgets the quieter half. |
 
 ### Agent
@@ -97,7 +98,10 @@ need a restart.
 ```json
 {
   "role": "agent",
-  "tunnel": "10.100.0.2:5689",
+  "tunnels": {
+    "eu": { "address": "10.100.0.2:5689", "services": ["minecraft", "gmod"] },
+    "us": { "address": "10.103.0.2:5689", "services": ["gmod"] }
+  },
   "mark": 123,
   "udp_timeout_secs": 60,
   "services": [
@@ -127,7 +131,7 @@ need a restart.
 
 | Field | |
 |---|---|
-| `tunnel` | Address (IP and port) to listen on for the edge, TCP and UDP. Restart. |
+| `tunnels` | Where edges reach the agent, by name: an `address` (IP and port) to listen on, TCP and UDP, and the ids of the `services` reached through it, TCP and UDP alike. Connections and datagrams for other services are dropped; an empty list drops them all. Every service needs a tunnel. New addresses take a restart, lists only a reload. |
 | `mark` | Firewall mark of transparent sockets, which routes their replies back, see [Transparent upstreams](#transparent-upstreams). |
 | `udp_timeout_secs` | Idle time after which a UDP flow is closed, 60 by default. |
 | `udp_max_flows` | Most UDP flows open at once, all services and threads together, 16384 by default. Beyond, the thread that needs room closes the half of its flows quiet the longest, which spares players: they send all the time. |
@@ -183,7 +187,10 @@ flow table was full, the line also tells how many flows were evicted.
             enable = true;
             settings = {
               role = "agent";
-              tunnel = "10.100.0.2:5689";
+              tunnels.eu = {
+                address = "10.100.0.2:5689";
+                services = [ "minecraft" ];
+              };
               services = [ /* ... */ ];
             };
           };
@@ -198,10 +205,10 @@ The module runs the proxy as a hardened service with a dynamic user, sets
 `net.ipv4.tcp_fastopen = 3` on agents and raises `net.core.[rw]mem_max`, unless the
 system sets them otherwise. It runs `--check` when the system is built, so a
 configuration the proxy would refuse never gets deployed. Configuration changes
-reload the service, restarting an agent only for a new tunnel address.
+reload the service, restarting an agent only for new tunnel addresses.
 
-- `openFirewall` opens the ports an edge listens on. An agent's tunnel port is for
-  the private interface to open, for example with `networking.firewall.interfaces.wg0`.
+- `openFirewall` opens the ports an edge listens on. An agent's tunnel ports are for
+  the private interfaces to open, for example with `networking.firewall.interfaces.wg0`.
 - With nftables, edges rate-limit new connections and UDP flows in the kernel,
   before anything reaches the tunnel: by default 10 per second from one IPv4
   address or IPv6 /64 and 1000 per second per port, in bursts of twice as many.
@@ -422,8 +429,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-`nix flake check` also builds the package and boots client, edge, agent and backend
-VMs to check what upstreams see over IPv4 and IPv6, that clients' UDP bypasses the
+`nix flake check` also builds the package and boots client, agent, backend and two
+edge VMs to check what upstreams see over IPv4 and IPv6 through each edge, that the
+second edge only reaches its tunnel's services, that clients' UDP bypasses the first
 edge's kernel through AF_XDP and has its new flows limited there, that agent and
 edge reload without restarting, and that the edge limits a connection flood.
 

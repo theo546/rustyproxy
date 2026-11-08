@@ -87,7 +87,8 @@ deploy() {
       on "$AGENT" "cat > $OPT/agent-$name-$link.json && systemd-run -q \
         --unit rpbench-agent-$name-$link -p LimitNOFILE=1048576 $AGENT_CPUS \
         $OPT/bin-$name $OPT/agent-$name-$link.json" <<EOF
-{"role":"agent","tunnel":"${VIA[$link]}:57$v$l","services":[
+{"role":"agent","tunnels":{"$link":{"address":"${VIA[$link]}:57$v$l","services":["iperf","echo"]}},
+ "services":[
   {"id":"iperf","protocol":"tcp","upstreams":[{"address":"127.0.0.1:5201"}]},
   {"id":"iperf","protocol":"udp","upstreams":[{"address":"127.0.0.1:5201"}]},
   {"id":"echo","protocol":"udp","upstreams":[{"address":"127.0.0.1:7000"}]}]}

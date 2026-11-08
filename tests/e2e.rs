@@ -138,7 +138,7 @@ fn setup(ip: &str, edge_services: &str, agent_services: &str) -> Setup {
 /// `agent` holds the agent's settings besides its role and tunnel.
 fn setup_with(ip: &str, edge_services: &str, agent: &str) -> Setup {
     let tunnel = free_port(ip);
-    let agent = spawn(&agent_config(tunnel, agent), "tunnel listening");
+    let agent = spawn(&agent_config(tunnel, agent), "listening on");
     let edge = spawn(&edge_config(tunnel, edge_services), "listening on");
     Setup {
         agent,
@@ -156,8 +156,17 @@ fn edge_config(tunnel: SocketAddr, services: &str) -> String {
     )
 }
 
+/// An agent with a single tunnel, for all the services of `settings`.
 fn agent_config(tunnel: SocketAddr, settings: &str) -> String {
-    format!(r#"{{"role":"agent","tunnel":"{tunnel}","udp_timeout_secs":2,{settings}}}"#)
+    let parsed: serde_json::Value = serde_json::from_str(&format!("{{{settings}}}")).unwrap();
+    let ids: Vec<_> = (parsed["services"].as_array().unwrap().iter())
+        .map(|service| service["id"].to_string())
+        .collect();
+    format!(
+        r#"{{"role":"agent","tunnels":{{"t":{{"address":"{tunnel}","services":[{}]}}}},
+            "udp_timeout_secs":2,{settings}}}"#,
+        ids.join(",")
+    )
 }
 
 /// Writes `tag` to every connection, then echoes.
@@ -765,7 +774,7 @@ fn udp_hands_flows_over_when_busy() {
         r#""udp_threads":4,"services":[
             {{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#
     );
-    let agent = on_one_cpu(|| spawn(&agent_config(tunnel, &agent), "tunnel listening"));
+    let agent = on_one_cpu(|| spawn(&agent_config(tunnel, &agent), "listening on"));
     let _edge = spawn(&one_lane_edge(tunnel, listen), "listening on");
     let thread = |line: String| line.rsplit_once(" on ").unwrap().1.to_owned();
     let clients: Arc<[UdpSocket]> = (0..16)
@@ -826,7 +835,7 @@ fn udp_replies_handed_over_stay_bounded() {
             {{"id":"game","protocol":"udp","upstreams":[{{"address":"{}"}}]}}]"#,
         backend.local_addr().unwrap()
     );
-    let agent = on_one_cpu(|| spawn(&agent_config(tunnel, &agent), "tunnel listening"));
+    let agent = on_one_cpu(|| spawn(&agent_config(tunnel, &agent), "listening on"));
     let _edge = spawn(&one_lane_edge(tunnel, listen), "listening on");
     let stop = Arc::new(AtomicBool::new(false));
     let flood = {
@@ -876,7 +885,7 @@ fn udp_flow_limit_counts_all_threads() {
         r#""udp_max_flows":3,"udp_threads":4,"services":[
             {{"id":"game","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]"#
     );
-    let _agent = spawn(&agent_config(tunnel, &agent), "tunnel listening");
+    let _agent = spawn(&agent_config(tunnel, &agent), "listening on");
     let _edge = spawn(&one_lane_edge(tunnel, listen), "listening on");
     let clients = [(); 3].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
     let ports: Vec<_> = clients
@@ -931,7 +940,7 @@ fn edge_routes_to_several_agents() {
                 {{"id":"game","protocol":"udp","upstreams":[{{"address":"{udp}"}}]}}]"#
         );
         (
-            spawn(&agent_config(tunnel, &services), "tunnel listening"),
+            spawn(&agent_config(tunnel, &services), "listening on"),
             tunnel,
         )
     };
@@ -965,6 +974,81 @@ fn edge_routes_to_several_agents() {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     assert_eq!(udp_exchange(&socket, game_a, b"ping"), b"ping");
     assert_eq!(udp_exchange(&socket, game_b, b"ping").len(), 2);
+}
+
+/// Expects a connection through `addr` to be closed without a byte.
+fn assert_closed(addr: SocketAddr) {
+    match connect(addr).read(&mut [0]) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("{addr}: {other:?}"),
+    }
+}
+
+#[test]
+fn agent_serves_each_tunnel_its_own_services() {
+    // Two edges reach the agent at two addresses, as over two WireGuard links: each
+    // gets the services of its own tunnel, the agent replying from that address, and
+    // nothing of the other's, which it asks for all the same.
+    let ids = ["one", "two"];
+    let tcp = [b"1", b"2"].map(|tag| tcp_echo("127.0.0.1", tag));
+    let udp = [(); 2].map(|()| udp_echo("127.0.0.1"));
+    let tunnels = [free_port("127.0.0.1"), free_port("127.0.0.2")];
+    let config = |first: &str, second: SocketAddr| {
+        format!(
+            r#"{{"role":"agent","tunnels":{{
+                "first":{{"address":"{}","services":[{first}]}},
+                "second":{{"address":"{second}","services":["two"]}}}},"services":[
+                {{"id":"one","protocol":"tcp","upstreams":[{{"address":"{}"}}]}},
+                {{"id":"one","protocol":"udp","upstreams":[{{"address":"{}"}}]}},
+                {{"id":"two","protocol":"tcp","upstreams":[{{"address":"{}"}}]}},
+                {{"id":"two","protocol":"udp","upstreams":[{{"address":"{}"}}]}}]}}"#,
+            tunnels[0], tcp[0], udp[0], tcp[1], udp[1]
+        )
+    };
+    let agent = spawn(&config(r#""one""#, tunnels[1]), "listening on");
+    // Each edge listens for both services: `listens[edge][service]`.
+    let listens = [(); 2].map(|()| [(); 2].map(|()| free_port("127.0.0.1")));
+    let _edges = [0, 1].map(|edge| {
+        let services: Vec<_> = (ids.iter().zip(listens[edge]))
+            .flat_map(|(id, listen)| {
+                ["tcp", "udp"].map(|protocol| {
+                    format!(r#"{{"id":"{id}","protocol":"{protocol}","listen":["{listen}"]}}"#)
+                })
+            })
+            .collect();
+        let services = format!("[{}]", services.join(","));
+        spawn(&edge_config(tunnels[edge], &services), "listening on")
+    });
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for edge in [0, 1] {
+        let (own, other) = (listens[edge][edge], listens[edge][1 - edge]);
+        assert_eq!(read_byte(&mut connect(own)), b"12"[edge]);
+        assert_eq!(udp_exchange(&client, own, b"x"), b"x");
+
+        assert_closed(other);
+        agent.wait_for(&format!("{}: not on this tunnel", ids[1 - edge]));
+        // Its own socket: a late reply to the exchange above would pass for one.
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        probe.send_to(b"x", other).unwrap();
+        let line = agent.wait_for(&format!("{}: udp from", ids[1 - edge]));
+        assert!(line.ends_with("not on this tunnel"), "{line}");
+        probe
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        assert!(probe.recv(&mut [0; 64]).is_err(), "a reply from {other}");
+    }
+
+    // The first tunnel takes the second service too.
+    agent.reload(&config(r#""one","two""#, tunnels[1]));
+    agent.wait_for("configuration reloaded");
+    assert_eq!(read_byte(&mut connect(listens[0][1])), b'2');
+    assert_eq!(udp_exchange(&client, listens[0][1], b"x"), b"x");
+    // A new address is refused, lists included.
+    let moved = SocketAddr::from(([127, 0, 0, 3], tunnels[1].port()));
+    agent.reload(&config(r#""one""#, moved));
+    agent.wait_for("reload: tunnel addresses only change on restart");
+    assert_eq!(read_byte(&mut connect(listens[0][1])), b'2');
 }
 
 #[test]

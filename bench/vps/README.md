@@ -34,8 +34,8 @@ edge's `udp_threads`, and `:xdp` at the end for its players' datagrams to go
 through AF_XDP on the edge VM's external interface, which only one version at a
 time can, and not over mimic, whose XDP program takes the interface. Each run
 starts them on edge and agent and stops them when it ends.
-Their edge configuration names its agents, so versions from before the `agents`
-setting do not run.
+Their configurations name the edge's agents and the agent's tunnels, so versions
+from before the `tunnels` setting do not run.
 
 - **`iperf.sh`**: `iperf3 -R -u -b 1000m -t 30 -P 5` from the edge, 5 UDP flows of
   1 Gbit/s from the agent's side, over each link alone and through each version, in

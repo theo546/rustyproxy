@@ -3,13 +3,17 @@
 //! The configuration can be reloaded: connections and flows keep the upstream they
 //! started with, new ones follow the new configuration.
 //!
-//! UDP runs on one worker per CPU. The tunnel steers each edge lane to one of them,
-//! which owns the lane's flows both ways until it is too busy: it then gives flows
-//! away, sockets and all, to the other workers, hands them the flows' records, and
-//! packs their replies with the lane's others.
+//! Each tunnel has its own address and services: what reaches it, with any client
+//! address, only reaches those.
+//!
+//! UDP runs on one worker per CPU, with a socket of each tunnel. A tunnel steers each
+//! edge lane to one of them, which owns the lane's flows both ways until it is too
+//! busy: it then gives flows away, sockets and all, to the other workers, hands them
+//! the flows' records, and packs their replies with the lane's others.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::mem::{swap, take};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -59,6 +63,8 @@ type Current = Mutex<Arc<Agent>>;
 struct Service<R> {
     id: String,
     routes: R,
+    /// The tunnels it is reached through, by index.
+    tunnels: Vec<usize>,
     stats: Arc<Stats>,
 }
 
@@ -155,24 +161,29 @@ fn now_ms() -> u64 {
 
 /// The running agent, to reload.
 pub struct Handle {
-    tunnel: SocketAddr,
+    /// Tunnel addresses, whose index tells tunnels apart.
+    tunnels: Vec<SocketAddr>,
     udp_threads: Option<NonZeroUsize>,
     udp_io_uring: bool,
     current: Arc<Current>,
 }
 
 pub fn start(config: &config::Agent) -> io::Result<Handle> {
-    let current = Arc::new(Mutex::new(Arc::new(Agent::new(config, None)?)));
-    let listener = net::tcp_listener(config.tunnel, true)?;
-    tokio::spawn(accept(listener, current.clone()));
+    let tunnels: Vec<_> = (config.tunnels.values()).map(|t| t.address).collect();
+    let current = Arc::new(Mutex::new(Arc::new(Agent::new(config, &tunnels, None)?)));
+    for (index, &address) in tunnels.iter().enumerate() {
+        let listener = net::tcp_listener(address, true)?;
+        tokio::spawn(accept(listener, index, current.clone()));
+    }
     // One per CPU this process may run on, unless configured.
     let workers = config
         .udp_threads
         .or_else(|| std::thread::available_parallelism().ok())
         .map_or(1, usize::from);
-    let tunnels = net::udp_steered(config.tunnel, workers)?;
-    let mailboxes: Arc<[Mailbox]> = tunnels
-        .iter()
+    let mut groups = (tunnels.iter())
+        .map(|&address| net::udp_steered(address, workers).map(Vec::into_iter))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mailboxes: Arc<[Mailbox]> = (0..workers)
         .map(|_| Mailbox::new())
         .collect::<io::Result<_>>()?;
     // Not everywhere: Docker's default seccomp profile, for one, forbids io_uring.
@@ -184,21 +195,25 @@ pub fn start(config: &config::Agent) -> io::Result<Handle> {
         Some(Err(e)) => (Vec::new(), Some(e)),
         None => (Vec::new(), None),
     };
-    for (index, tunnel) in tunnels.into_iter().enumerate() {
+    for index in 0..workers {
+        // Its socket of each tunnel.
+        let sockets = groups.iter_mut().filter_map(Iterator::next).collect();
         let (current, mailboxes, ring) = (current.clone(), mailboxes.clone(), rings.pop());
         crate::spawn_thread(&format!("udp-{index}"), move || {
-            Worker::new(index, tunnel, mailboxes, ring)?.run(&current)
+            Worker::new(index, sockets, mailboxes, ring)?.run(&current)
         })?;
     }
     tokio::spawn(log_stats(current.clone()));
-    info!("tunnel listening on {}", config.tunnel);
+    for (name, tunnel) in &config.tunnels {
+        info!("tunnel {name} listening on {}", tunnel.address);
+    }
     if let Some(e) = no_ring {
         info!("udp: no io_uring ({e}), one system call per upstream socket");
     } else if config.udp_io_uring {
         debug!("udp: io_uring in use");
     }
     Ok(Handle {
-        tunnel: config.tunnel,
+        tunnels,
         udp_threads: config.udp_threads,
         udp_io_uring: config.udp_io_uring,
         current,
@@ -207,8 +222,11 @@ pub fn start(config: &config::Agent) -> io::Result<Handle> {
 
 impl Handle {
     pub fn reload(&self, config: &config::Agent) {
-        if config.tunnel != self.tunnel {
-            error!("reload: the tunnel address only changes on restart");
+        // Addresses are unique on both sides.
+        if config.tunnels.len() != self.tunnels.len()
+            || (config.tunnels.values()).any(|tunnel| !self.tunnels.contains(&tunnel.address))
+        {
+            error!("reload: tunnel addresses only change on restart");
             return;
         }
         if config.udp_threads != self.udp_threads {
@@ -217,7 +235,7 @@ impl Handle {
         if config.udp_io_uring != self.udp_io_uring {
             warn!("reload: udp_io_uring only changes on restart");
         }
-        match Agent::new(config, Some(&crate::snapshot(&self.current))) {
+        match Agent::new(config, &self.tunnels, Some(&crate::snapshot(&self.current))) {
             Ok(agent) => {
                 *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(agent);
                 info!("configuration reloaded");
@@ -228,7 +246,12 @@ impl Handle {
 }
 
 impl Agent {
-    fn new(config: &config::Agent, previous: Option<&Self>) -> io::Result<Self> {
+    /// `addresses` gives the index of each tunnel.
+    fn new(
+        config: &config::Agent,
+        addresses: &[SocketAddr],
+        previous: Option<&Self>,
+    ) -> io::Result<Self> {
         let mut agent = Self {
             tcp: HashMap::new(),
             udp: HashMap::new(),
@@ -239,39 +262,61 @@ impl Agent {
         for service in &config.services {
             let id = service.id().to_owned();
             let key = proto::service_key(&id);
+            let tunnels = (config.tunnels.values())
+                .filter(|tunnel| tunnel.services.contains(&id))
+                .filter_map(|tunnel| addresses.iter().position(|&a| a == tunnel.address))
+                .collect();
             match service {
                 AgentService::Tcp { upstreams, .. } => {
-                    let stats = stats(previous.map(|agent| &agent.tcp), key);
                     let routes = Routes::Fixed(Pool::new(upstreams)?);
-                    agent.tcp.insert(key, Service { id, routes, stats });
+                    let service = Service::new(id, routes, tunnels, previous.map(|a| &a.tcp));
+                    agent.tcp.insert(key, service);
                 }
                 AgentService::Udp { upstreams, .. } => {
-                    let stats = stats(previous.map(|agent| &agent.udp), key);
                     let routes = Pool::new(upstreams)?;
-                    agent.udp.insert(key, Service { id, routes, stats });
+                    let service = Service::new(id, routes, tunnels, previous.map(|a| &a.udp));
+                    agent.udp.insert(key, service);
                 }
                 AgentService::Minecraft { hosts, .. } => {
-                    let stats = stats(previous.map(|agent| &agent.tcp), key);
                     let mut by_host = HashMap::new();
                     for (host, upstreams) in hosts {
                         by_host.insert(minecraft::normalize_host(host), Pool::new(upstreams)?);
                     }
                     let routes = Routes::ByHost(by_host);
-                    agent.tcp.insert(key, Service { id, routes, stats });
+                    let service = Service::new(id, routes, tunnels, previous.map(|a| &a.tcp));
+                    agent.tcp.insert(key, service);
                 }
             }
         }
         for service in &config.services {
-            info!("{}: {} service ready", service.id(), service.protocol());
+            let (id, protocol) = (service.id(), service.protocol());
+            let tunnels: Vec<_> = (config.tunnels.iter())
+                .filter(|(_, tunnel)| tunnel.services.iter().any(|other| other == id))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            info!("{id}: {protocol} service ready on {}", tunnels.join(", "));
         }
         Ok(agent)
     }
 }
 
-fn stats<R>(previous: Option<&HashMap<u32, Service<R>>>, key: u32) -> Arc<Stats> {
-    previous
-        .and_then(|services| services.get(&key))
-        .map_or_else(Arc::default, |service| service.stats.clone())
+impl<R> Service<R> {
+    /// Keeps the stats of the service it replaces among `previous`, if any.
+    fn new(
+        id: String,
+        routes: R,
+        tunnels: Vec<usize>,
+        previous: Option<&HashMap<u32, Self>>,
+    ) -> Self {
+        let stats = (previous.and_then(|services| services.get(&proto::service_key(&id))))
+            .map_or_else(Arc::default, |service| service.stats.clone());
+        Self {
+            id,
+            routes,
+            tunnels,
+            stats,
+        }
+    }
 }
 
 async fn log_stats(current: Arc<Current>) {
@@ -358,12 +403,13 @@ impl Upstream {
     }
 }
 
-async fn accept(listener: TcpListener, current: Arc<Current>) {
+/// Takes connections to the tunnel of index `tunnel`.
+async fn accept(listener: TcpListener, tunnel: usize, current: Arc<Current>) {
     loop {
         let (stream, peer) = net::accept(&listener).await;
         let agent = crate::snapshot(&current);
         tokio::spawn(async move {
-            if let Err(e) = tcp_session(&agent, stream).await {
+            if let Err(e) = tcp_session(&agent, tunnel, stream).await {
                 debug!("tunnel connection from {peer}: {e}");
             }
         });
@@ -384,12 +430,15 @@ async fn read_header(stream: &TcpStream) -> io::Result<Header> {
         .ok_or_else(|| invalid("bad tunnel header"))
 }
 
-async fn tcp_session(agent: &Agent, inbound: TcpStream) -> io::Result<()> {
+async fn tcp_session(agent: &Agent, tunnel: usize, inbound: TcpStream) -> io::Result<()> {
     let header = timeout(PREFACE_TIMEOUT, read_header(&inbound)).await??;
     let service = agent
         .tcp
         .get(&header.service)
         .ok_or_else(|| invalid("unknown service"))?;
+    if !service.tunnels.contains(&tunnel) {
+        return Err(invalid(&format!("{}: not on this tunnel", service.id)));
+    }
     let mut early = Vec::new();
     let (pool, login) = match &service.routes {
         Routes::Fixed(pool) => (pool, None),
@@ -464,7 +513,26 @@ async fn connect(
     None
 }
 
-type FlowKey = (SocketAddr, Header);
+/// A flow, by the edge lane it comes through and its header.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(test, derive(Debug))]
+struct FlowKey {
+    /// The lane's address.
+    edge: SocketAddr,
+    header: Header,
+    /// Index of the lane's tunnel. Last, which comparisons seldom reach, and a u32
+    /// rather than a usize, as sorting moves records whole.
+    tunnel: u32,
+}
+
+/// Leaves the tunnel out, saving a round of SipHash per lookup: flows apart by tunnel
+/// alone, of an edge reaching two tunnels from one address, share a hash.
+impl Hash for FlowKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.edge.hash(state);
+        self.header.hash(state);
+    }
+}
 
 struct Flow {
     /// The edge lane and header it comes with.
@@ -546,7 +614,7 @@ impl Flows {
     fn insert(&mut self, epoll: &Epoll, flow: Flow) -> Option<usize> {
         let slot = self.free.pop().unwrap_or(self.slots.len());
         if let Err(e) = epoll.add(flow.socket.as_raw_fd(), slot as u64) {
-            warn!("udp flow from {}: {e}", flow.key.1.client);
+            warn!("udp flow from {}: {e}", flow.key.header.client);
             if slot < self.slots.len() {
                 self.free.push(slot);
             }
@@ -679,7 +747,7 @@ impl Flows {
         self.retain(|flow| {
             let keep = now.saturating_sub(flow.last_seen.max(flow.last_reply)) < timeout_ms;
             if !keep {
-                debug!("udp flow from {} closed", flow.key.1.client);
+                debug!("udp flow from {} closed", flow.key.header.client);
             }
             keep
         });
@@ -832,9 +900,9 @@ struct Parcel {
     /// Records for flows of the giver's lanes, numbered per flow, with their payload
     /// in `data`.
     requests: Vec<(FlowKey, u64, Range<usize>)>,
-    /// Replies for edge lanes of the receiver: the lane, and the length of the header
-    /// the payload follows in `data`.
-    replies: Vec<(SocketAddr, usize, Range<usize>)>,
+    /// Replies for edge lanes of the receiver: the lane, by tunnel and address, and
+    /// the length of the header the payload follows in `data`.
+    replies: Vec<(u32, SocketAddr, usize, Range<usize>)>,
     data: Vec<u8>,
     /// Flows of the receiver's lanes gone, after which record.
     closed: Vec<(FlowKey, u64)>,
@@ -847,19 +915,19 @@ impl Parcel {
         self.requests.push((key, seq, start..self.data.len()));
     }
 
-    fn reply(&mut self, edge: SocketAddr, header: &[u8], payload: &[u8]) {
+    fn reply(&mut self, key: &FlowKey, header: &[u8], payload: &[u8]) {
         let start = self.data.len();
         self.data.extend_from_slice(header);
         self.data.extend_from_slice(payload);
-        self.replies
-            .push((edge, header.len(), start..self.data.len()));
+        let range = start..self.data.len();
+        (self.replies).push((key.tunnel, key.edge, header.len(), range));
     }
 
     /// What its records take: empty datagrams are records too.
     fn bytes(&self) -> usize {
         self.data.len()
             + self.requests.len() * size_of::<(FlowKey, u64, Range<usize>)>()
-            + self.replies.len() * size_of::<(SocketAddr, usize, Range<usize>)>()
+            + self.replies.len() * size_of::<(u32, SocketAddr, usize, Range<usize>)>()
     }
 
     /// Empty datagrams carry no data, but are records all the same.
@@ -989,19 +1057,27 @@ struct Io {
     ring: Option<Ring>,
 }
 
-/// Epoll tokens of a worker's tunnel socket and mailbox; flows have their slot.
-const TUNNEL: u64 = u64::MAX;
-const MAILBOX: u64 = u64::MAX - 1;
+/// Epoll tokens of a worker's mailbox and of its first tunnel socket, the others
+/// following; flows have their slot, far below.
+const MAILBOX: u64 = 1 << 63;
+const TUNNELS: u64 = MAILBOX + 1;
 
-/// One UDP thread: the edge lanes the tunnel steers to it, and their flows, but for
+/// A worker's socket of one tunnel, and the replies packed for it: its edges only
+/// take them from the tunnel's address.
+struct Tunnel {
+    socket: UdpSocket,
+    packer: Packer,
+}
+
+/// One UDP thread: the edge lanes the tunnels steer to it, and their flows, but for
 /// those it gave away; and the flows other workers gave it.
 struct Worker {
     index: usize,
-    tunnel: UdpSocket,
+    /// By index.
+    tunnels: Vec<Tunnel>,
     flows: Flows,
     batch: RecvBatch,
     io: Io,
-    packer: Packer,
     /// Flows whose sockets epoll found readable in its last round, and those of them
     /// read through io_uring, with their sockets.
     ready: Vec<usize>,
@@ -1020,14 +1096,19 @@ struct Worker {
 impl Worker {
     fn new(
         index: usize,
-        tunnel: UdpSocket,
+        sockets: Vec<UdpSocket>,
         mailboxes: Arc<[Mailbox]>,
         ring: Option<Ring>,
     ) -> io::Result<Self> {
+        let tunnels = (sockets.into_iter())
+            .map(|socket| {
+                let packer = Packer::new(socket.local_addr()?.is_ipv6());
+                Ok(Tunnel { socket, packer })
+            })
+            .collect::<io::Result<_>>()?;
         Ok(Self {
             index,
-            packer: Packer::new(tunnel.local_addr()?.is_ipv6()),
-            tunnel,
+            tunnels,
             flows: Flows::new(index),
             batch: RecvBatch::new(),
             io: Io {
@@ -1047,7 +1128,9 @@ impl Worker {
     /// Forwards both ways, expires idle flows, and gives flows away while too busy.
     fn run(mut self, current: &Current) -> io::Result<()> {
         let epoll = Epoll::new()?;
-        epoll.add(self.tunnel.as_raw_fd(), TUNNEL)?;
+        for (index, tunnel) in self.tunnels.iter().enumerate() {
+            epoll.add(tunnel.socket.as_raw_fd(), TUNNELS + index as u64)?;
+        }
         epoll.add(self.mailboxes[self.index].wake.as_raw_fd(), MAILBOX)?;
         let mut next_sweep = Instant::now() + SWEEP_INTERVAL;
         // Time spent from the first event to the end of each loop, since `window` began:
@@ -1060,8 +1143,8 @@ impl Worker {
                 let agent = agent.get_or_insert_with(|| crate::snapshot(current));
                 for &token in tokens {
                     match token {
-                        TUNNEL => self.on_edges(agent, &epoll),
                         MAILBOX => self.on_mailbox(agent, &epoll),
+                        TUNNELS.. => self.on_edges(agent, &epoll, (token - TUNNELS) as usize),
                         slot => self.ready.push(slot as usize),
                     }
                 }
@@ -1085,16 +1168,24 @@ impl Worker {
                 next_sweep = now + SWEEP_INTERVAL;
             }
             self.post();
-            self.packer.flush(self.tunnel.as_raw_fd());
+            self.flush();
             busy += woke.map_or(Duration::ZERO, |woke| woke.elapsed());
         }
     }
 
-    fn on_edges(&mut self, agent: &Agent, epoll: &Epoll) {
+    /// Sends the replies packed so far.
+    fn flush(&mut self) {
+        for Tunnel { socket, packer } in &mut self.tunnels {
+            packer.flush(socket.as_raw_fd());
+        }
+    }
+
+    /// Takes a batch from the edges through the tunnel of index `tunnel`.
+    fn on_edges(&mut self, agent: &Agent, epoll: &Epoll, tunnel: usize) {
         // Replies packed so far leave first: forwarding a batch from the edges takes a
         // send per flow.
-        self.packer.flush(self.tunnel.as_raw_fd());
-        let n = match self.batch.recv(self.tunnel.as_raw_fd()) {
+        self.flush();
+        let n = match self.batch.recv(self.tunnels[tunnel].socket.as_raw_fd()) {
             Ok(n) => n,
             Err(e) => {
                 if e.kind() != io::ErrorKind::WouldBlock {
@@ -1110,7 +1201,11 @@ impl Worker {
                 continue;
             };
             for (header, payload) in self.batch.datagrams(i).flat_map(proto::records) {
-                let key = (edge, header);
+                let key = FlowKey {
+                    edge,
+                    header,
+                    tunnel: tunnel as u32,
+                };
                 if let Some((owner, seq)) = self.given.next(&key) {
                     let parcel = &mut self.outgoing[owner];
                     parcel.request(key, seq, payload);
@@ -1134,15 +1229,15 @@ impl Worker {
     /// away, and sends upstream the records for those.
     fn on_mailbox(&mut self, agent: &Agent, epoll: &Epoll) {
         self.mailboxes[self.index].collect(&mut self.inbox);
-        let tunnel = self.tunnel.as_raw_fd();
         for parcel in &self.inbox {
-            for (edge, header, range) in &parcel.replies {
-                let (header, payload) = parcel.data[range.clone()].split_at(*header);
-                self.packer.push(tunnel, *edge, header, payload);
+            for &(tunnel, edge, header, ref range) in &parcel.replies {
+                let (header, payload) = parcel.data[range.clone()].split_at(header);
+                let Tunnel { socket, packer } = &mut self.tunnels[tunnel as usize];
+                packer.push(socket.as_raw_fd(), edge, header, payload);
             }
         }
         // As for a batch from the edges.
-        self.packer.flush(tunnel);
+        self.flush();
         for parcel in &mut self.inbox {
             for &(key, seq) in &parcel.closed {
                 self.given.closed(key, parcel.from, seq);
@@ -1227,14 +1322,14 @@ impl Worker {
             }
         };
         let echo = &flow.echo[..flow.echo_len];
+        let Tunnel { socket, packer } = &mut self.tunnels[flow.key.tunnel as usize];
         let mut bytes = 0;
         for datagram in messages.flat_map(|i| self.batch.datagrams(i)) {
             if flow.home == self.index {
-                let tunnel = self.tunnel.as_raw_fd();
-                self.packer.push(tunnel, flow.key.0, echo, datagram);
+                packer.push(socket.as_raw_fd(), flow.key.edge, echo, datagram);
             } else {
                 let parcel = &mut self.outgoing[flow.home];
-                parcel.reply(flow.key.0, echo, datagram);
+                parcel.reply(&flow.key, echo, datagram);
                 if parcel.bytes() >= PARCEL_BYTES {
                     let mailbox = &self.mailboxes[flow.home];
                     hand_over(mailbox, self.index, parcel, &mut self.given);
@@ -1311,11 +1406,19 @@ impl Worker {
 }
 
 fn open_flow(agent: &Agent, key: FlowKey, home: usize, now: u64) -> Option<Flow> {
-    let header = key.1;
+    let header = key.header;
     let Some(service) = agent.udp.get(&header.service) else {
         debug!("udp from {}: unknown service", header.client);
         return None;
     };
+    if !service.tunnels.contains(&(key.tunnel as usize)) {
+        let (id, edge) = (&service.id, key.edge);
+        debug!(
+            "{id}: udp from {} through {edge}: not on this tunnel",
+            header.client
+        );
+        return None;
+    }
     for upstream in service.routes.candidates(header.client) {
         let socket =
             match net::udp_upstream(upstream.addr, upstream.spoof(header.client, agent.mark)) {
@@ -1366,10 +1469,11 @@ mod tests {
     fn key(port: u16) -> FlowKey {
         let client = SocketAddr::from(([203, 0, 113, 9], port));
         let local = SocketAddr::from(([198, 51, 100, 1], 27015));
-        (
-            SocketAddr::from(([10, 0, 0, 1], 5689)),
-            Header::new(0, 1, client, local),
-        )
+        FlowKey {
+            edge: SocketAddr::from(([10, 0, 0, 1], 5689)),
+            header: Header::new(0, 1, client, local),
+            tunnel: 0,
+        }
     }
 
     #[test]

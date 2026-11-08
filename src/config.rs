@@ -90,8 +90,8 @@ impl std::fmt::Display for Protocol {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Agent {
-    /// Address the agent listens on for both TCP and UDP tunnel traffic.
-    pub tunnel: SocketAddr,
+    /// Where edges reach the agent, by name.
+    pub tunnels: HashMap<String, Tunnel>,
     /// Firewall mark applied to transparent upstream sockets.
     pub mark: Option<u32>,
     #[serde(default = "default_udp_timeout")]
@@ -105,6 +105,15 @@ pub struct Agent {
     #[serde(default = "yes")]
     pub udp_io_uring: bool,
     pub services: Vec<AgentService>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tunnel {
+    /// For both TCP and UDP.
+    pub address: SocketAddr,
+    /// Ids of the services reached through it, TCP and UDP alike.
+    pub services: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -278,6 +287,35 @@ impl Agent {
                 }
             }
         }
+        self.check_tunnels()
+    }
+
+    /// A tunnel may list no services: a reload can turn its edge away, without a
+    /// restart.
+    fn check_tunnels(&self) -> Result<(), String> {
+        if self.tunnels.is_empty() {
+            return Err("no tunnels".into());
+        }
+        let mut addresses = HashSet::new();
+        for (name, tunnel) in &self.tunnels {
+            if !addresses.insert(tunnel.address) {
+                return Err(format!(
+                    "tunnel {name}: {} is already listened on",
+                    tunnel.address
+                ));
+            }
+            if let Some(id) = (tunnel.services.iter())
+                .find(|&id| !self.services.iter().any(|service| service.id() == id))
+            {
+                return Err(format!("tunnel {name}: unknown service {id}"));
+            }
+        }
+        if let Some(service) = self.services.iter().find(|service| {
+            !(self.tunnels.values())
+                .any(|tunnel| tunnel.services.iter().any(|id| id == service.id()))
+        }) {
+            return Err(format!("service {}: on no tunnel", service.id()));
+        }
         Ok(())
     }
 }
@@ -345,17 +383,23 @@ mod tests {
 {"role":"edge","agents":{"a":"10.0.0.1:1"},"xdp":["eth0"],"xdp_limits":{"per_address":10,"per_port":1000},"services":[{"id":"g","protocol":"udp","listen":["[::]:1"]}]} =>
 {"role":"edge","agents":{"a":"10.0.0.1:1"},"xdp_limits":{"per_address":10,"per_port":1000},"services":[{"id":"g","protocol":"udp","listen":["[::]:1"]}]} => xdp_limits without xdp
 {"role":"edge","agents":{"a":"10.0.0.1:1"},"xdp":["eth0"],"xdp_limits":{"per_address":0,"per_port":1000},"services":[{"id":"g","protocol":"udp","listen":["[::]:1"]}]} => nonzero
-{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"[::1]:1"}]},{"id":"g","protocol":"udp","upstreams":[{"address":"name.example:1"}]},{"id":"mc","protocol":"minecraft","hosts":{"*":[{"address":"10.0.0.9:1"}]}}]} =>
-{"role":"agent","tunnel":"10.0.0.1:1","services":[]} => no services
-{"role":"agent","tunnel":"10.0.0.1:1","udp_threads":0,"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1"}]}]} => nonzero
-{"role":"agent","tunnel":"10.0.0.1:1","udp_timeout_secs":0,"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1"}]}]} => must be positive
-{"role":"agent","tunnel":"10.0.0.1:1","udp_max_flows":0,"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1"}]}]} => must be positive
-{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"10.0.0.9:1"}]},{"id":"g","protocol":"minecraft","hosts":{"x":[{"address":"10.0.0.9:1"}]}}]} => duplicate minecraft service
-{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"tcp","upstreams":[]}]} => no upstreams
-{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"10.0.0.9"}]}]} => is not host:port
-{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"minecraft","hosts":{}}]} => no hosts
-{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"minecraft","hosts":{"X":[{"address":"10.0.0.9:1"}],"x.":[{"address":"10.0.0.9:1"}]}}]} => duplicate host
-{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1","proxy_protocol":"v1"}]}]} => v1 does not support UDP
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g","mc"]}},"services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"[::1]:1"}]},{"id":"g","protocol":"udp","upstreams":[{"address":"name.example:1"}]},{"id":"mc","protocol":"minecraft","hosts":{"*":[{"address":"10.0.0.9:1"}]}}]} =>
+{"role":"agent","tunnels":{"a":{"address":"10.0.0.1:1","services":["g","mc"]},"b":{"address":"10.0.1.1:1","services":["g"]},"c":{"address":"10.0.2.1:1","services":[]}},"services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"[::1]:1"}]},{"id":"g","protocol":"udp","upstreams":[{"address":"name.example:1"}]},{"id":"mc","protocol":"minecraft","hosts":{"*":[{"address":"10.0.0.9:1"}]}}]} =>
+{"role":"agent","tunnel":"10.0.0.1:1","services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"[::1]:1"}]},{"id":"g","protocol":"udp","upstreams":[{"address":"name.example:1"}]},{"id":"mc","protocol":"minecraft","hosts":{"*":[{"address":"10.0.0.9:1"}]}}]} => unknown field `tunnel`
+{"role":"agent","tunnels":{},"services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"[::1]:1"}]},{"id":"g","protocol":"udp","upstreams":[{"address":"name.example:1"}]},{"id":"mc","protocol":"minecraft","hosts":{"*":[{"address":"10.0.0.9:1"}]}}]} => no tunnels
+{"role":"agent","tunnels":{"a":{"address":"10.0.0.1:1","services":["g"]},"b":{"address":"10.0.0.1:1","services":["mc"]}},"services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"[::1]:1"}]},{"id":"g","protocol":"udp","upstreams":[{"address":"name.example:1"}]},{"id":"mc","protocol":"minecraft","hosts":{"*":[{"address":"10.0.0.9:1"}]}}]} => 10.0.0.1:1 is already listened on
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g","mc","x"]}},"services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"[::1]:1"}]},{"id":"g","protocol":"udp","upstreams":[{"address":"name.example:1"}]},{"id":"mc","protocol":"minecraft","hosts":{"*":[{"address":"10.0.0.9:1"}]}}]} => tunnel t: unknown service x
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g"]}},"services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"[::1]:1"}]},{"id":"g","protocol":"udp","upstreams":[{"address":"name.example:1"}]},{"id":"mc","protocol":"minecraft","hosts":{"*":[{"address":"10.0.0.9:1"}]}}]} => service mc: on no tunnel
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g"]}},"services":[]} => no services
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g"]}},"udp_threads":0,"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1"}]}]} => nonzero
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g"]}},"udp_timeout_secs":0,"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1"}]}]} => must be positive
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g"]}},"udp_max_flows":0,"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1"}]}]} => must be positive
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g"]}},"services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"10.0.0.9:1"}]},{"id":"g","protocol":"minecraft","hosts":{"x":[{"address":"10.0.0.9:1"}]}}]} => duplicate minecraft service
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g"]}},"services":[{"id":"g","protocol":"tcp","upstreams":[]}]} => no upstreams
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g"]}},"services":[{"id":"g","protocol":"tcp","upstreams":[{"address":"10.0.0.9"}]}]} => is not host:port
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g"]}},"services":[{"id":"g","protocol":"minecraft","hosts":{}}]} => no hosts
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g"]}},"services":[{"id":"g","protocol":"minecraft","hosts":{"X":[{"address":"10.0.0.9:1"}],"x.":[{"address":"10.0.0.9:1"}]}}]} => duplicate host
+{"role":"agent","tunnels":{"t":{"address":"10.0.0.1:1","services":["g"]}},"services":[{"id":"g","protocol":"udp","upstreams":[{"address":"10.0.0.9:1","proxy_protocol":"v1"}]}]} => v1 does not support UDP
 "#;
 
     #[test]

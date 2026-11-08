@@ -44,8 +44,11 @@ let
         )
       )
     );
-  boundPorts =
-    if isAgent then [ (port cfg.settings.tunnel) ] else listenPorts "tcp" ++ listenPorts "udp";
+  # Sorted: the agent tells its tunnels apart by address, so renaming one reloads it.
+  tunnelAddresses = lib.optionals isAgent (
+    lib.sort lib.lessThan (lib.catAttrs "address" (lib.attrValues cfg.settings.tunnels))
+  );
+  boundPorts = if isAgent then map port tunnelAddresses else listenPorts "tcp" ++ listenPorts "udp";
 
   capabilities =
     lib.optional (lib.any (port: port < 1024) boundPorts) "CAP_NET_BIND_SERVICE"
@@ -122,7 +125,7 @@ in
       description = ''
         Configuration of this node, written to /etc/rustyproxy.json. See the README
         for the format of edge and agent configurations. Changes are reloaded in
-        place, except a new tunnel address on an agent, or new `udp_threads`,
+        place, except new tunnel addresses on an agent, or new `udp_threads`,
         `udp_io_uring` or `xdp`, which restart it.
       '';
       example = lib.literalExpression ''
@@ -266,7 +269,7 @@ in
       # Keeps retrying while the private link comes up at boot.
       startLimitIntervalSec = 0;
       reloadTriggers = [ configFile ];
-      restartTriggers = lib.optional isAgent cfg.settings.tunnel ++ [
+      restartTriggers = tunnelAddresses ++ [
         (cfg.settings.udp_threads or null)
         (cfg.settings.udp_io_uring or null)
         (cfg.settings.xdp or null)

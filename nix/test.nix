@@ -1,8 +1,10 @@
-# Boots a client, an edge, an agent and a backend and checks, over IPv4 and IPv6,
+# Boots a client, two edges, an agent and a backend and checks, over IPv4 and IPv6,
 # what address upstreams see: the client's for transparent upstreams (behind the
-# agent or on the agent itself), the agent's otherwise. The edge takes UDP from
-# clients through AF_XDP, and limits new UDP flows itself there. Then reloads the
-# agent and the edge, and floods the edge with new connections.
+# agent or on the agent itself), through either edge, the agent's otherwise. The
+# first edge takes UDP from clients through AF_XDP, and limits new UDP flows itself
+# there. The second reaches the agent through a tunnel of its own, which serves it
+# only some services, until a reload of the agent adds the last one. Then reloads
+# the edge, and floods it with new connections.
 #
 # The test driver numbers nodes alphabetically and gives node N the addresses
 # 192.168.V.N and 2001:db8:V::N on each of its VLANs V.
@@ -151,6 +153,14 @@ let
     ];
     plain = upstreams false [ "192.168.2.2:7000" ];
   };
+
+  # Each edge listens for every service.
+  edgeServices = bothProtocols (
+    id: protocol: {
+      inherit id protocol;
+      listen = [ "[::]:${toString ports.${id}}" ];
+    }
+  );
 in
 pkgs.testers.runNixOSTest {
   name = "rustyproxy";
@@ -159,9 +169,11 @@ pkgs.testers.runNixOSTest {
     # 1
     agent = {
       imports = [ module ];
+      # The second edge's link is VLAN 4.
       virtualisation.vlans = [
         1
         2
+        4
       ];
       networking.useNetworkd = true;
       networking.nftables.enable = true;
@@ -177,15 +189,30 @@ pkgs.testers.runNixOSTest {
         transparent.enable = true;
         settings = {
           role = "agent";
-          tunnel = "192.168.1.1:5689";
+          tunnels = {
+            edge = {
+              address = "192.168.1.1:5689";
+              services = lib.attrNames ports;
+            };
+            edge2 = {
+              address = "192.168.4.1:5689";
+              services = [
+                "remote"
+                "local"
+              ];
+            };
+          };
           services = agentServices routes;
         };
       };
-      # "plain" turns transparent, IPv4 only.
+      # "plain" turns transparent, IPv4 only, and reaches the second edge too.
       specialisation.reload.configuration = {
-        services.rustyproxy.settings.services = lib.mkForce (
-          agentServices (routes // { plain = upstreams true [ "192.168.2.2:7000" ]; })
-        );
+        services.rustyproxy.settings = {
+          services = lib.mkForce (
+            agentServices (routes // { plain = upstreams true [ "192.168.2.2:7000" ]; })
+          );
+          tunnels.edge2.services = lib.mkForce (lib.attrNames ports);
+        };
       };
     };
 
@@ -233,12 +260,7 @@ pkgs.testers.runNixOSTest {
           agents.agent = "192.168.1.1:5689";
           # The clients' VLAN.
           xdp = [ "eth2" ];
-          services = bothProtocols (
-            id: protocol: {
-              inherit id protocol;
-              listen = [ "[::]:${toString ports.${id}}" ];
-            }
-          );
+          services = edgeServices;
         };
       };
       # "plain" on a second port too.
@@ -252,27 +274,52 @@ pkgs.testers.runNixOSTest {
         ];
       };
     };
+
+    # 5
+    edge2 = {
+      imports = [ module ];
+      virtualisation.vlans = [
+        3
+        4
+      ];
+      services.rustyproxy = {
+        enable = true;
+        openFirewall = true;
+        settings = {
+          role = "edge";
+          agents.agent = "192.168.4.1:5689";
+          services = edgeServices;
+        };
+      };
+    };
   };
 
   testScript = ''
     start_all()
-    edge.wait_for_unit("rustyproxy.service")
     agent.wait_for_unit("rustyproxy.service")
     agent.wait_for_open_port(7001, "192.168.2.1")
     agent.wait_for_open_port(7001, "2001:db8:2::1")
     backend.wait_for_open_port(7000)
-    edge.wait_until_succeeds("ss -Htln sport = :7000 | grep -q .")
+    for node in [edge, edge2]:
+        node.wait_for_unit("rustyproxy.service")
+        node.wait_until_succeeds("ss -Htln sport = :7000 | grep -q .")
 
-    def check(port, seen_v4, seen_v6):
-        for edge_ip, seen in [("192.168.3.4", seen_v4), ("2001:db8:3::4", seen_v6)]:
+    # Edge n is at 192.168.3.n and 2001:db8:3::n.
+    def check(n, port, seen_v4, seen_v6):
+        for edge_ip, seen in [(f"192.168.3.{n}", seen_v4), (f"2001:db8:3::{n}", seen_v6)]:
             for proto in ["tcp", "udp"]:
                 with subtest(f"{proto} to {edge_ip} port {port}"):
                     out = client.succeed(f"query {proto} {edge_ip} {port}").strip()
                     assert out == seen, f"upstream saw {out}, expected {seen}"
 
-    check(7000, "192.168.3.3", "2001:db8:3::3")
-    check(7001, "192.168.3.3", "2001:db8:3::3")
-    check(7002, "192.168.2.1", "192.168.2.1")
+    for n in [4, 5]:
+        check(n, 7000, "192.168.3.3", "2001:db8:3::3")
+        check(n, 7001, "192.168.3.3", "2001:db8:3::3")
+    check(4, 7002, "192.168.2.1", "192.168.2.1")
+
+    with subtest("the second edge only reaches the services of its tunnel"):
+        for proto in ["tcp", "udp"]:
+            client.fail(f"query {proto} 192.168.3.5 7002")
 
     with subtest("UDP from clients bypasses the edge's kernel through AF_XDP"):
         edge.succeed("journalctl -u rustyproxy | grep -q 'xdp on eth2'")
@@ -301,8 +348,10 @@ pkgs.testers.runNixOSTest {
         agent.succeed("/run/booted-system/specialisation/reload/bin/switch-to-configuration test")
         agent.wait_until_succeeds("journalctl -u rustyproxy | grep -q 'configuration reloaded'")
         assert agent.succeed("systemctl show -P MainPID rustyproxy") == pid
-        out = client.succeed("query tcp 192.168.3.4 7002").strip()
-        assert out == "192.168.3.3", f"upstream saw {out} after the reload"
+        for edge_ip in ["192.168.3.4", "192.168.3.5"]:
+            for proto in ["tcp", "udp"]:
+                out = client.succeed(f"query {proto} {edge_ip} 7002").strip()
+                assert out == "192.168.3.3", f"upstream saw {out} through {edge_ip}"
 
     with subtest("the edge reloads its configuration in place"):
         pid = edge.succeed("systemctl show -P MainPID rustyproxy")

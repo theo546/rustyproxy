@@ -68,7 +68,8 @@ pub fn run(binary: &Path, o: &Options) -> io::Result<()> {
     let mut agent = start(
         binary,
         &format!(
-            r#"{{"role":"agent","tunnel":"{tunnel}","services":[
+            r#"{{"role":"agent","tunnels":{{"t":{{"address":"{tunnel}","services":["b"]}}}},
+                "services":[
                 {{"id":"b","protocol":"tcp","upstreams":[{{"address":"{backend}"}}]}},
                 {{"id":"b","protocol":"udp","upstreams":[{{"address":"{backend}"}}]}}]}}"#
         ),
