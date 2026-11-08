@@ -31,6 +31,8 @@
       nixosModules.default = ./nix/module.nix;
 
       checks = forAllSystems (system: {
+        # The package's tests, including those its build skips.
+        tests = self.packages.${system}.default.overrideAttrs { checkFlags = [ ]; };
         vm = import ./nix/test.nix {
           pkgs = pkgsFor system;
           module = self.nixosModules.default;

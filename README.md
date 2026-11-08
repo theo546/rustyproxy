@@ -429,11 +429,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-`nix flake check` also builds the package and boots client, agent, backend and two
-edge VMs to check what upstreams see over IPv4 and IPv6 through each edge, that the
-second edge only reaches its tunnel's services, that clients' UDP bypasses the first
-edge's kernel through AF_XDP and has its new flows limited there, that agent and
-edge reload without restarting, and that the edge limits a connection flood.
+`nix flake check` also builds the package, runs the two tests its build skips, which
+need the CPUs to themselves to get the agent busy, and boots client, agent, backend
+and two edge VMs to check what upstreams see over IPv4 and IPv6 through each edge,
+that the second edge only reaches its tunnel's services, that clients' UDP bypasses
+the first edge's kernel through AF_XDP and has its new flows limited there, that
+agent and edge reload without restarting, and that the edge limits a connection
+flood.
 
 Miri runs the unit tests under both of its aliasing models. It cannot make system
 calls: those of `src/udp.rs` go to a stand-in kernel, `src/udp/kernel.rs`, which

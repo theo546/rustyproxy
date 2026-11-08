@@ -751,7 +751,8 @@ fn one_lane_edge(tunnel: SocketAddr, listen: SocketAddr) -> String {
 }
 
 /// Whether the clients and the edge have CPUs besides the agent's, pinned to one:
-/// sharing it, they never keep its thread busy enough to hand flows over.
+/// sharing it, they never keep its thread busy enough to hand flows over. Other loads
+/// can starve them too: nix/package.nix skips the tests calling this, by name.
 fn spare_cpu() -> bool {
     let cpus = thread::available_parallelism().map_or(1, usize::from);
     if cpus < 2 {
