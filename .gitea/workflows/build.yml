@@ -14,8 +14,16 @@ jobs:
       - name: Checkout
         uses: https://${{ vars.REGISTRY_URL }}/external/checkout@${{ vars.CHECKOUT_MODULE_VERSION }}
 
+      # The runner's Docker is in gVisor, whose network stack has no GSO, GRO, path MTU
+      # nor choice of a reply's source address, and which loads no eBPF: the tests of
+      # those only run on GitHub.
       - name: Format, lint and test
-        run: docker build --network host --target check .
+        run: |
+          docker build --network host --target check --build-arg TEST_ARGS="
+            --skip=packs_records_per_destination
+            --skip=sends_and_receives_runs_whole
+            --skip=the_verifier_accepts_the_program
+            --skip=udp_proxy_protocol_v2" .
 
   Build-and-push-Docker-image:
     needs: Verify

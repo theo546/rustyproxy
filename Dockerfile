@@ -9,13 +9,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cp target/release/rustyproxy /rustyproxy
 
 FROM build AS check
+# For the tests, such as --skip=NAME.
+ARG TEST_ARGS=
 RUN rustup component add clippy rustfmt
 COPY tests tests
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo fmt --all --check \
     && cargo clippy --workspace --all-targets --locked -- -D warnings \
-    && cargo test --workspace --locked
+    && cargo test --workspace --locked -- $TEST_ARGS
 
 FROM scratch
 ARG GIT_COMMIT=unknown
