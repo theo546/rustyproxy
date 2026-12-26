@@ -1,5 +1,5 @@
 {
-  description = "TCP/UDP game proxy: a public edge forwards traffic to private agents over WireGuard links";
+  description = "Expose private TCP and UDP services through a public host";
 
   inputs = {
     nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";

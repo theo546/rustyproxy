@@ -1,14 +1,14 @@
 # rustyproxy
 
-TCP/UDP game proxy for servers on private networks. An **edge** on a public machine
-accepts players and forwards their traffic over a private link, such as WireGuard,
-carried as fake TCP where UDP fares badly, to **agents** next to the game servers.
-An agent picks an upstream server and, if asked, shows it the player's real address.
+TCP/UDP proxy for services on private networks. An **edge** on a public machine
+accepts clients and forwards their traffic over a private link, such as WireGuard,
+carried as fake TCP where UDP fares badly, to **agents** next to the servers. An
+agent picks an upstream server and, if asked, shows it the client's real address.
 
 ```
-                               ┌── WireGuard ──> agent (home server) ──> game servers
-players ──> edge (public VPS) ─┤
-                               └── WireGuard ──> agent (other host) ───> game servers
+                               ┌── private link ──> agent (home server) ──> servers
+clients ──> edge (public VPS) ─┤
+                               └── private link ──> agent (other host) ───> servers
 ```
 
 - TCP and UDP, IPv4 and IPv6, any number of services and agents.
@@ -17,17 +17,17 @@ players ──> edge (public VPS) ─┤
 - Upstream failover by priority, with recently failed upstreams tried last.
 - Real client addresses for upstreams: PROXY protocol v1/v2 (v2 for UDP too), or
   transparent connections spoofing the client address.
-- Configuration reloaded in place, without dropping players.
+- Configuration reloaded in place, without dropping clients.
 - Optionally, UDP on the edge bypasses the kernel's network stack, through AF_XDP.
 - One binary of about 1 MB, using a few MB of RAM at rest and tens under heavy load.
 
 ## How it works
 
-Traffic crosses the edge–agent link unencrypted, behind a small header giving the
-service, the client's address and the address it reached: the link must be private
-and authenticated, as WireGuard is. What reaches one of an agent's tunnels, with any
+Traffic crosses the link between edge and agent unencrypted, behind a small header
+giving the service, the client's address and the address it reached: the link must be
+private and authenticated, as WireGuard is. What reaches one of an agent's tunnels, with any
 client address, reaches only that tunnel's services: bind each tunnel to the agent's
-address on the WireGuard link of the edges it serves.
+address on the link to the edges it serves.
 
 - **TCP**: one connection to the agent per client connection, starting with the
   header, then `splice(2)`: the kernel moves the bytes without copying them to
@@ -213,7 +213,7 @@ reload the service, restarting an agent only for new tunnel addresses.
 - With nftables, edges rate-limit new connections and UDP flows in the kernel,
   before anything reaches the tunnel: by default 10 per second from one IPv4
   address or IPv6 /64 and 1000 per second per port, in bursts of twice as many.
-  Players already connected are never limited. See `limits.*`.
+  Clients already connected are never limited. See `limits.*`.
 - An edge with `xdp` gets the capabilities, the `bpf` system call and the locked
   memory it needs, and applies the limits above itself, with `xdp_limits`, to the
   datagrams nftables no longer sees.
@@ -255,8 +255,8 @@ docker run -d --name rustyproxy --network host --security-opt seccomp=./seccomp.
 
 ## Transparent upstreams
 
-A transparent upstream sees connections coming from the player's address. Its
-replies are addressed to the player, so the agent's host must route them back to
+A transparent upstream sees connections coming from the client's address. Its
+replies are addressed to the client, so the agent's host must route them back to
 rustyproxy rather than to the internet. The NixOS module does it with
 `transparent.enable`; elsewhere:
 
@@ -270,13 +270,13 @@ packets of those connections coming back get a second mark, routed to a table th
 delivers everything locally. This works for upstreams in Docker bridge networks and
 on the agent's host alike, without listing subnets. Requirements:
 
-- The upstream must route the player's address through the agent's host: true for
+- The upstream must route the client's address through the agent's host: true for
   containers on a bridge of that host, and for the host itself.
-- The upstream must listen on the player's address family; list one upstream per
+- The upstream must listen on the client's address family; list one upstream per
   family, as in the example above.
 - A UDP upstream on the agent's host itself must listen on the address configured
   as upstream, not on a wildcard: a wildcard socket answers from whatever address
-  routes to the player, which conntrack cannot match.
+  routes to the client, which conntrack cannot match.
 
 ## Performance
 

@@ -111,7 +111,7 @@ let
 in
 {
   options.services.rustyproxy = {
-    enable = lib.mkEnableOption "rustyproxy, a TCP/UDP game proxy";
+    enable = lib.mkEnableOption "rustyproxy, a TCP/UDP proxy";
 
     package = lib.mkOption {
       type = lib.types.package;
