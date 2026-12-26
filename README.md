@@ -175,7 +175,7 @@ flow table was full, the line also tells how many flows were evicted.
 
 ```nix
 {
-  inputs.rustyproxy.url = "git+https://gitea.theo546.cloud/docker/rustyproxy.git";
+  inputs.rustyproxy.url = "github:theo546/rustyproxy";
   inputs.rustyproxy.inputs.nixpkgs.follows = "nixpkgs";
 
   outputs = { nixpkgs, rustyproxy, ... }: {
@@ -324,7 +324,7 @@ more.
   players simulated from its other 2, each sending 66 datagrams of 300 bytes per
   second to an echo.
 - Links: direct, WireGuard, and WireGuard carried as fake TCP by phantun 0.8.1,
-  [rustytun](https://gitea.theo546.cloud/docker/rustytun) or mimic 0.7.0 (Debian's,
+  [rustytun](https://github.com/theo546/rustytun) or mimic 0.7.0 (Debian's,
   with its kernel module), MTU 1428 over these three. mimic cannot run beside
   `xdp`: its own XDP program takes the edge's network card.
 - Links take turns, over six rounds through the kernel and three with `xdp` or over
