@@ -2,7 +2,7 @@
   description = "TCP/UDP game proxy: a public edge forwards traffic to private agents over WireGuard links";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
     # Nightly Rust for Miri, which nixpkgs does not package.
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
