@@ -1,6 +1,6 @@
 # GitHub's: Gitea runs those of .gitea/workflows only. Checks each push and pull
-# request; then main's image is `latest`, and a tag such as v0.2.0 makes the image
-# 0.2.0 and a release with the static binaries. Each CPU's part runs on that CPU.
+# request; then main's image is `latest`, and a tag such as v0.1.0 makes the image
+# 0.1.0 and a release with the static binaries. Each CPU's part runs on that CPU.
 name: Build
 
 on:

@@ -1,6 +1,6 @@
 [package]
 name = "rustyproxy"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Expose private TCP and UDP services through a public host"
