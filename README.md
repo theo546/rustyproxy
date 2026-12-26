@@ -6,8 +6,9 @@ carried as fake TCP where UDP fares badly, to **agents** next to the game server
 An agent picks an upstream server and, if asked, shows it the player's real address.
 
 ```
-player ──► edge (public VPS) ══ WireGuard ══► agent (home server) ──► game server
-                             ══ WireGuard ══► agent (other host)  ──► game server
+                               ┌── WireGuard ──> agent (home server) ──> game servers
+players ──> edge (public VPS) ─┤
+                               └── WireGuard ──> agent (other host) ───> game servers
 ```
 
 - TCP and UDP, IPv4 and IPv6, any number of services and agents.
