@@ -17,7 +17,7 @@ players VM ──► edge VM ══ direct link ══════════�
 ## Running
 
 ```sh
-bench/vps/build.sh 986991e /tmp/before       # static binaries of any revision
+bench/vps/build.sh db6b56c /tmp/before       # static binaries of any revision
 bench/vps/build.sh HEAD /tmp/after
 export EDGE=192.0.2.1 AGENT=192.0.2.2 PLAYERS=192.0.2.3
 bench/vps/setup.sh /tmp/after/rustyproxy-bench /tmp/rustytun   # rustytun's Docker build
