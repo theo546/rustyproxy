@@ -25,9 +25,9 @@ clients ──> edge (public VPS) ─┤
 
 Traffic crosses the link between edge and agent unencrypted, behind a small header
 giving the service, the client's address and the address it reached: the link must be
-private and authenticated, as WireGuard is. What reaches one of an agent's tunnels, with any
-client address, reaches only that tunnel's services: bind each tunnel to the agent's
-address on the link to the edges it serves.
+private and authenticated, as WireGuard is. What reaches one of an agent's tunnels,
+with any client address, reaches only that tunnel's services: bind each tunnel to the
+agent's address on the link to the edges it serves.
 
 - **TCP**: one connection to the agent per client connection, starting with the
   header, then `splice(2)`: the kernel moves the bytes without copying them to
@@ -224,11 +224,14 @@ reload the service, restarting an agent only for new tunnel addresses.
 ### Docker
 
 ```sh
-docker build -t rustyproxy .
-docker run -d --name rustyproxy --network host -v ./config:/config:ro rustyproxy
+docker run -d --name rustyproxy --network host -v ./config:/config:ro \
+  ghcr.io/theo546/rustyproxy
 docker kill -s HUP rustyproxy   # reload ./config/config.json
 ```
 
+- The image is for x86_64 and arm64. `latest` follows the main branch, and each
+  [release](https://github.com/theo546/rustyproxy/releases) has its own, by version,
+  and the binaries, to run without Docker. `docker build -t rustyproxy .` builds it.
 - Mount the directory, not the file: editors replace the file, and a mounted file
   would stay the old one.
 - The image holds only the static binary. On the host, set `net.ipv4.tcp_fastopen =
@@ -248,7 +251,7 @@ curl -fsSL https://raw.githubusercontent.com/moby/moby/docker-v$v/vendor/github.
   | jq '.syscalls += [{"names": ["io_uring_setup", "io_uring_enter", "io_uring_register"], "action": "SCMP_ACT_ALLOW"}]' \
   > seccomp.json
 docker run -d --name rustyproxy --network host --security-opt seccomp=./seccomp.json \
-  -v ./config:/config:ro rustyproxy
+  -v ./config:/config:ro ghcr.io/theo546/rustyproxy
 ```
 
 `--security-opt seccomp=unconfined` works too, but filters nothing at all.
